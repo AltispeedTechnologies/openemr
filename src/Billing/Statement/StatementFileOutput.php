@@ -6,7 +6,9 @@
  * @package   OpenEMR
  * @link      https://www.open-emr.org
  * @author    Stephen Waite <stephen.waite@cmsvt.com>
+ * @author    Simon Quigley <squigley@altispeed.com>
  * @copyright Copyright (c) 2026 Stephen Waite <stephen.waite@cmsvt.com>
+ * @copyright Copyright (c) 2026 Simon Quigley <squigley@altispeed.com>
  * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
  */
 
@@ -15,7 +17,7 @@ declare(strict_types=1);
 namespace OpenEMR\Billing\Statement;
 
 use Mpdf\Mpdf;
-use OpenEMR\Pdf\Config_Mpdf;
+use OpenEMR\Billing\StatementEnvelope;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Process\Exception\ExceptionInterface as ProcessException;
 use Symfony\Component\Process\Process;
@@ -53,7 +55,7 @@ final readonly class StatementFileOutput implements StatementOutput
         $batch = file_get_contents($batchFile);
         $batch = $batch === false ? '' : $batch;
         if ($this->htmlStatements) {
-            $pdf = new Mpdf(Config_Mpdf::getConfigMpdf());
+            $pdf = new Mpdf(StatementEnvelopeDocuments::pdfConfig());
             if ($this->rightToLeft) {
                 $pdf->SetDirectionality('rtl');
             }
@@ -96,31 +98,176 @@ final readonly class StatementFileOutput implements StatementOutput
     }
 
     /**
-     * The text batch on letter pages in Courier: a form feed starts a page, and the
-     * remit-to, visit-date, appointment and current-balance lines are bold.
+     * The text batch in Courier. A form feed starts a page. A windowed
+     * page uses the configured paper and no margin. A stock page, including
+     * one whose return address did not fit the window, uses letter paper
+     * and the stock margins. A mixed batch keeps each page on its own paper.
      */
     private static function textPdf(string $batch): string
     {
-        $pdf = new \Cezpdf('LETTER');
-        $pdf->ezSetMargins(45, 9, 36, 10);
+        $pieces = preg_split("/\014/", $batch);
+        $pieces = $pieces === false ? [] : $pieces;
+        $pages = [];
+        $windowed = [];
+        foreach ($pieces as $piece) {
+            if ($piece === '') {
+                continue;
+            }
+            $flag = StatementEnvelope::textPageWindowed($piece);
+            $pages[] = StatementEnvelope::stripTextPageMark($piece);
+            $windowed[] = $flag;
+        }
+        if ($pages === []) {
+            return self::drawTextPdf([], true);
+        }
+        $known = array_values(array_filter(
+            $windowed,
+            static fn (?bool $flag): bool => $flag !== null,
+        ));
+        $uniform = $known === [] || count(array_unique($known, SORT_REGULAR)) === 1;
+        if ($uniform) {
+            $useWindow = $known[0] ?? StatementEnvelopeDocuments::textMarginsAreZero();
+
+            return self::drawTextPdf($pages, $useWindow);
+        }
+
+        return self::drawMixedTextPdf($pages, $windowed);
+    }
+
+    /**
+     * @param list<string> $pages
+     */
+    private static function drawTextPdf(array $pages, bool $windowed): string
+    {
+        $paper = $windowed ? StatementEnvelope::sheetFormat() : 'LETTER';
+        $pdf = new \Cezpdf($paper);
+        if ($windowed) {
+            $pdf->ezSetMargins(0, 0, 0, 0);
+        } else {
+            $pdf->ezSetMargins(45, 9, 36, 10);
+        }
         $pdf->selectFont('Courier');
         $pdf->ezSetY(self::pageTop($pdf));
-        $lines = preg_split('/(?<=\n)/', $batch);
-        $lines = $lines === false ? [] : $lines;
-        $last = count($lines) - 1;
-        foreach ($lines as $i => $line) {
-            if (str_contains($line, "\014") && $i < $last) {
+        $width = self::pageWidth($pdf);
+        $columns = $width > 0.0 ? (int) floor($width / 7.2) : 0;
+        foreach ($pages as $index => $page) {
+            if ($index > 0) {
                 $pdf->ezNewPage();
                 $pdf->ezSetY(self::pageTop($pdf));
-                $line = str_replace("\014", '', $line);
             }
+            $lines = preg_split('/(?<=\n)/', $page);
+            $lines = $lines === false ? [] : $lines;
+            foreach ($lines as $line) {
+                $plain = rtrim(str_replace("\014", '', $line), "\r\n");
+                $keepsAmount = preg_match('/\d+\.\d{2}$/', $plain) === 1;
+                if ($columns > 0 && strlen($plain) > $columns && !$keepsAmount) {
+                    $plain = substr($plain, 0, $columns);
+                }
+                $bold = stristr($plain, 'REMIT TO') !== false
+                    || stristr($plain, 'Visit Date') !== false
+                    || stristr($plain, 'Future Appointments') !== false
+                    || stristr($plain, 'Current') !== false;
+                $pdf->ezText($bold ? '<b>' . $plain . '</b>' : $plain, 12, ['justification' => 'left', 'leading' => 12]);
+            }
+        }
+
+        return $pdf->ezOutput();
+    }
+
+    /**
+     * @param list<string> $pages
+     * @param list<bool|null> $windowed
+     */
+    private static function drawMixedTextPdf(array $pages, array $windowed): string
+    {
+        $firstWindow = ($windowed[0] ?? false) === true;
+        $pdf = new Mpdf(self::textMpdfConfig($firstWindow));
+        foreach ($pages as $index => $page) {
+            $useWindow = ($windowed[$index] ?? false) === true;
+            if ($index > 0) {
+                $pdf->AddPageByArray(self::textMpdfPage($useWindow));
+            }
+            $pdf->WriteHTML(self::textPageHtml($page));
+        }
+        $binary = $pdf->Output('', 'S');
+        if (!is_string($binary)) {
+            throw new \RuntimeException('The statement PDF was not produced.');
+        }
+
+        return $binary;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function textMpdfConfig(bool $windowed): array
+    {
+        $page = self::textMpdfPage($windowed);
+
+        return [
+            'mode' => 'utf-8',
+            'format' => $page['sheet-size'],
+            'margin_left' => $page['margin-left'],
+            'margin_right' => $page['margin-right'],
+            'margin_top' => $page['margin-top'],
+            'margin_bottom' => $page['margin-bottom'],
+            'tempDir' => sys_get_temp_dir(),
+        ];
+    }
+
+    /**
+     * @return array<string, float|string>
+     */
+    private static function textMpdfPage(bool $windowed): array
+    {
+        if ($windowed) {
+            return [
+                'orientation' => 'P',
+                'sheet-size' => self::mpdfPaper(StatementEnvelope::sheetFormat()),
+                'margin-left' => 0.0,
+                'margin-right' => 0.0,
+                'margin-top' => 0.0,
+                'margin-bottom' => 0.0,
+            ];
+        }
+        $mm = static fn (float $pt): float => $pt * 25.4 / 72.0;
+
+        return [
+            'orientation' => 'P',
+            'sheet-size' => 'Letter',
+            'margin-top' => $mm(45.0),
+            'margin-bottom' => $mm(9.0),
+            'margin-left' => $mm(36.0),
+            'margin-right' => $mm(10.0),
+        ];
+    }
+
+    private static function mpdfPaper(string $paper): string
+    {
+        return match (strtoupper($paper)) {
+            'LETTER' => 'Letter',
+            'LEGAL' => 'Legal',
+            'A4' => 'A4',
+            'A5' => 'A5',
+            default => 'Letter',
+        };
+    }
+
+    private static function textPageHtml(string $page): string
+    {
+        $html = '';
+        $lines = preg_split("/\r\n|\n|\r/", $page);
+        $lines = $lines === false ? [] : $lines;
+        foreach ($lines as $line) {
+            $escaped = htmlspecialchars($line, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
             $bold = stristr($line, 'REMIT TO') !== false
                 || stristr($line, 'Visit Date') !== false
                 || stristr($line, 'Future Appointments') !== false
                 || stristr($line, 'Current') !== false;
-            $pdf->ezText($bold ? '<b>' . $line . '</b>' : $line, 12, ['justification' => 'left', 'leading' => 6]);
+            $html .= ($bold ? '<b>' . $escaped . '</b>' : $escaped) . '<br />';
         }
-        return $pdf->ezOutput();
+
+        return '<div style="font-family: courier; font-size: 12pt; line-height: 12pt;">' . $html . '</div>';
     }
 
     /**
@@ -132,6 +279,16 @@ final readonly class StatementFileOutput implements StatementOutput
         $height = is_array($page) && is_numeric($page['pageHeight'] ?? null) ? (float) $page['pageHeight'] : 0.0;
         $margin = is_array($page) && is_numeric($page['topMargin'] ?? null) ? (float) $page['topMargin'] : 0.0;
         return $height - $margin;
+    }
+
+    private static function pageWidth(\Cezpdf $pdf): float
+    {
+        $page = $pdf->ez;
+        $width = is_array($page) && is_numeric($page['pageWidth'] ?? null) ? (float) $page['pageWidth'] : 0.0;
+        $left = is_array($page) && is_numeric($page['leftMargin'] ?? null) ? (float) $page['leftMargin'] : 0.0;
+        $right = is_array($page) && is_numeric($page['rightMargin'] ?? null) ? (float) $page['rightMargin'] : 0.0;
+
+        return max(0.0, $width - $left - $right);
     }
 
     private static function send(string $file): never
