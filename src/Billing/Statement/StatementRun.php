@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Billing\Statement;
 
+use OpenEMR\Billing\StatementEnvelope;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -58,6 +59,7 @@ final readonly class StatementRun
         $skipped = [];
         $belowMinimum = [];
         $emailFailures = [];
+        $skippedAddress = [];
 
         foreach (self::byPatient($invoices) as $pid => $patientInvoices) {
             [$stmt, $encounterIds, $snapshots] = $this->buildPatientStatement(
@@ -72,12 +74,12 @@ final readonly class StatementRun
 
             if ($delivery === StatementDelivery::Portal) {
                 if (!$this->steps->isPortalAuthorized($pid)) {
-                    return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, StatementRunResult::PORTAL_NOT_AUTHORIZED, $invoices);
+                    return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, $skippedAddress, StatementRunResult::PORTAL_NOT_AUTHORIZED, $invoices);
                 }
                 $statement = $this->steps->buildStatement($stmt);
                 $invoiceId = $pid . '-' . self::string($stmt, 'encounter');
                 if (!$this->steps->notifyPortal($pid, $snapshots, $statement, $invoiceId)) {
-                    return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, StatementRunResult::PORTAL_FAILED, $invoices);
+                    return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, $skippedAddress, StatementRunResult::PORTAL_FAILED, $invoices);
                 }
                 // Count the invoices as statemented only once the portal has the statement.
                 if ($toRecord !== []) {
@@ -94,7 +96,16 @@ final readonly class StatementRun
                 continue;
             }
 
-            $statement = $this->steps->buildStatement($stmt);
+            if ($delivery === StatementDelivery::Email) {
+                // An email is read on screen. The statement uses the stock layout.
+                $stmt['screen_copy'] = true;
+            }
+            try {
+                $statement = $this->steps->buildStatement($stmt);
+            } catch (StatementAddressException) {
+                $skippedAddress[] = $patient;
+                continue;
+            }
             if ($statement === '') {
                 // The site's print rules leave this statement out (its total is at or
                 // under the minimum amount to print). Nothing goes in the batch or the
@@ -108,9 +119,10 @@ final readonly class StatementRun
                 ]);
                 continue;
             }
+            $visible = StatementEnvelope::stripTextBatchMarks($statement);
             if ($delivery === StatementDelivery::Email) {
                 try {
-                    $this->steps->email($pid, $statement);
+                    $this->steps->email($pid, $visible);
                 } catch (\RuntimeException | \InvalidArgumentException $e) {
                     // Nothing went out: the statement isn't saved and its invoices aren't counted.
                     // StatementEmail's messages are written for the biller.
@@ -123,10 +135,10 @@ final readonly class StatementRun
             }
             $output .= $statement;
             $written++;
-            $this->steps->saveDocument($pid, $statement);
+            $this->steps->saveDocument($pid, $visible);
         }
 
-        return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, null, $invoices);
+        return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, $skippedAddress, null, $invoices);
     }
 
     /**
@@ -213,16 +225,17 @@ final readonly class StatementRun
      * @param list<string> $skipped
      * @param list<string> $belowMinimum
      * @param list<string> $emailFailures
+     * @param list<string> $skippedAddress
      * @param list<array<string, mixed>> $invoices
      */
-    private function result(string $output, int $written, array $skipped, array $belowMinimum, array $emailFailures, ?string $portalError, array $invoices): StatementRunResult
+    private function result(string $output, int $written, array $skipped, array $belowMinimum, array $emailFailures, array $skippedAddress, ?string $portalError, array $invoices): StatementRunResult
     {
         $pids = array_unique(array_map(static fn(array $invoice): int => self::int($invoice, 'pid'), $invoices));
         $onlyPatient = null;
         if (count($pids) === 1 && $invoices !== []) {
             $onlyPatient = ['firstName' => self::string($invoices[0], 'fname'), 'pid' => self::int($invoices[0], 'pid')];
         }
-        return new StatementRunResult($output, $written, $skipped, $belowMinimum, $emailFailures, $portalError, $onlyPatient);
+        return new StatementRunResult($output, $written, $skipped, $belowMinimum, $emailFailures, $skippedAddress, $portalError, $onlyPatient);
     }
 
     /**
