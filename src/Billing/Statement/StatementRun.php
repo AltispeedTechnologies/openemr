@@ -104,6 +104,11 @@ final readonly class StatementRun
                 $statement = $this->steps->buildStatement($stmt);
             } catch (StatementAddressException) {
                 $skippedAddress[] = $patient;
+                $this->logger->warning('Statement not sent: the address does not fit the envelope window', [
+                    'pid' => $pid,
+                    'encounters' => $encounterIds,
+                    'delivery' => $delivery->name,
+                ]);
                 continue;
             }
             if ($statement === '') {
@@ -135,7 +140,7 @@ final readonly class StatementRun
             }
             $output .= $statement;
             $written++;
-            $this->steps->saveDocument($pid, $visible);
+            $this->steps->saveDocument($pid, $visible, $delivery === StatementDelivery::Email);
         }
 
         return $this->result($output, $written, $skipped, $belowMinimum, $emailFailures, $skippedAddress, null, $invoices);

@@ -321,7 +321,7 @@ final class FakeStatementRunSteps implements StatementRunSteps
         return in_array($pid, $this->emptyFor, true) ? '' : 'statement ' . $pid . '|';
     }
 
-    public function saveDocument(int $pid, string $statement): void
+    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): void
     {
         $this->saved[] = [$pid, $statement];
     }

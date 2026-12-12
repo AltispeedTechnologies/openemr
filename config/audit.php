@@ -38,8 +38,10 @@ return [
         $c->get(ConnectionManager::class)->get(ConnectionType::NonAudited),
     ),
 
-    AuditLoggerInterface::class => EventAuditLogger::class,
-    EventAuditLogger::class,
+    // One logger for both database drivers, so a request-mode summary
+    // covers legacy queries and DBAL queries together.
+    AuditLoggerInterface::class => fn (): AuditLoggerInterface => EventAuditLogger::getInstance(),
+    EventAuditLogger::class => fn (): EventAuditLogger => EventAuditLogger::getInstance(),
 
     AuditConfig::class => function (TC $c) {
         $enabledCategories = array_map(
@@ -60,7 +62,10 @@ return [
         $auditConn = $c->get(ConnectionManager::class)
             ->get(ConnectionType::NonAudited);
         // Future: make this configurable
-        $sinks[] = new Audit\LogTablesSink(conn: $auditConn);
+        $sinks[] = new Audit\LogTablesSink(
+            conn: $auditConn,
+            siteDir: \OpenEMR\Core\OEGlobalsBag::getInstance()->getString('OE_SITE_DIR'),
+        );
         if ($c->getBool('ATNA_ENABLED')) {
             $sinks[] = $c->get(Audit\AtnaSink::class);
         }

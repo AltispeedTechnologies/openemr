@@ -50,7 +50,7 @@ interface StatementRunSteps
     /**
      * Save the statement in the patient's documents.
      */
-    public function saveDocument(int $pid, string $statement): void;
+    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): void;
 
     /**
      * Email the statement to the patient.
