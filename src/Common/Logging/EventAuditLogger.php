@@ -668,9 +668,9 @@ class EventAuditLogger implements AuditLoggerInterface
      *               The id of the record which is
      *               to be edited.
      */
-    public function updateRecordedDisclosure($dates, $event, $recipient, $description, $disclosure_id, mixed $patientId)
+    public function updateRecordedDisclosure($dates, $event, $recipient, $description, $disclosure_id, mixed $patientId): bool
     {
-        (new PhiAccessDisclosureService())->update($dates, $event, $recipient, $description, $disclosure_id, $patientId);
+        return (new PhiAccessDisclosureService())->update($dates, $event, $recipient, $description, $disclosure_id, $patientId);
     }
 
     /**
@@ -678,9 +678,9 @@ class EventAuditLogger implements AuditLoggerInterface
      *
      * @param $deletelid - The id of the record which is to be deleted.
      */
-    public function deleteDisclosure($deletelid, mixed $patientId)
+    public function deleteDisclosure($deletelid, mixed $patientId): bool
     {
-        (new PhiAccessDisclosureService())->delete($deletelid, $patientId);
+        return (new PhiAccessDisclosureService())->delete($deletelid, $patientId);
     }
 
     /**
