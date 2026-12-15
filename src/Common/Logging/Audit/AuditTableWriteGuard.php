@@ -14,6 +14,8 @@ declare(strict_types=1);
 
 namespace OpenEMR\Common\Logging\Audit;
 
+use Composer\Pcre\Preg;
+
 final class AuditTableWriteGuard
 {
     /** @var list<string> */
@@ -29,7 +31,7 @@ final class AuditTableWriteGuard
         if (self::upsertsGuardedTable($statement)) {
             return true;
         }
-        if (preg_match('/^drop\s+(?:database|schema)\b/i', $statement) === 1) {
+        if (Preg::match('/^drop\s+(?:database|schema)\b/i', $statement) === 1) {
             return true;
         }
         if (!self::startsWithMutation($statement) && !self::commonTableExpressionMutates($statement)) {
@@ -47,7 +49,7 @@ final class AuditTableWriteGuard
             $pattern = '/(?:\b(?:from|update|into|table|join|truncate)\s+|,\s*)'
                 . '(?:(?:`[^`]+`|[A-Za-z0-9_]+)\s*\.\s*)?`?'
                 . preg_quote($table, '/') . '`?(?![\w$])/i';
-            if (preg_match($pattern, $visible) === 1) {
+            if (Preg::match($pattern, $visible) === 1) {
                 return true;
             }
         }
@@ -61,13 +63,11 @@ final class AuditTableWriteGuard
      */
     private static function expandUpdateModifiers(string $statement): string
     {
-        $expanded = preg_replace(
+        return Preg::replace(
             '/\bupdate(?:\s+(?:low_priority|ignore))+\s+/i',
             'update ',
             $statement
         );
-
-        return is_string($expanded) ? $expanded : $statement;
     }
 
     /**
@@ -76,17 +76,22 @@ final class AuditTableWriteGuard
      */
     private static function upsertsGuardedTable(string $statement): bool
     {
-        if (preg_match('/^insert\b/i', $statement) !== 1) {
+        if (Preg::match('/^insert\b/i', $statement) !== 1) {
             return false;
         }
-        if (preg_match('/\bon\s+duplicate\s+key\s+update\b/i', $statement) !== 1) {
+        if (Preg::match('/\bon\s+duplicate\s+key\s+update\b/i', $statement) !== 1) {
             return false;
         }
-        if (preg_match('/\binto\s+((?:`?[A-Za-z0-9_]+`?\.)?`?[A-Za-z0-9_]+`?)/i', $statement, $match) !== 1) {
+        if (Preg::match('/\binto\s+((?:`?[A-Za-z0-9_]+`?\.)?`?[A-Za-z0-9_]+`?)/i', $statement, $match) !== 1) {
             return false;
         }
 
-        return self::targetIsGuarded($match[1]);
+        $target = $match[1] ?? null;
+        if (!is_string($target)) {
+            return false;
+        }
+
+        return self::targetIsGuarded($target);
     }
 
     /**
@@ -99,7 +104,7 @@ final class AuditTableWriteGuard
             return false;
         }
 
-        return preg_match('/^alter\s+table\b/i', ltrim(self::withoutSqlComments($sql))) === 1;
+        return Preg::match('/^alter\s+table\b/i', ltrim(self::withoutSqlComments($sql))) === 1;
     }
 
     /**
@@ -108,17 +113,14 @@ final class AuditTableWriteGuard
      */
     private static function dropTargetsGuardedTable(string $statement): bool
     {
-        if (preg_match('/^drop\s+(?:temporary\s+)?table\b/i', $statement) !== 1) {
+        if (Preg::match('/^drop\s+(?:temporary\s+)?table\b/i', $statement) !== 1) {
             return false;
         }
 
-        $rest = preg_replace('/^drop\s+(?:temporary\s+)?table\s+(?:if\s+exists\s+)?/i', '', $statement);
-        if (!is_string($rest)) {
-            return false;
-        }
-        $rest = preg_replace('/\s*;\s*$/', '', $rest) ?? $rest;
-        $rest = preg_replace('/\s+(?:restrict|cascade)\s*;?\s*$/i', '', $rest) ?? $rest;
-        $targets = preg_split('/\s*,\s*/', trim($rest)) ?: [];
+        $rest = Preg::replace('/^drop\s+(?:temporary\s+)?table\s+(?:if\s+exists\s+)?/i', '', $statement);
+        $rest = Preg::replace('/\s*;\s*$/', '', $rest);
+        $rest = Preg::replace('/\s+(?:restrict|cascade)\s*;?\s*$/i', '', $rest);
+        $targets = Preg::split('/\s*,\s*/', trim($rest)) ?: [];
         foreach ($targets as $target) {
             if (self::targetIsGuarded($target)) {
                 return true;
@@ -130,15 +132,12 @@ final class AuditTableWriteGuard
 
     private static function renameTargetsGuardedTable(string $statement): bool
     {
-        if (preg_match('/^rename\s+table\b/i', $statement) !== 1) {
+        if (Preg::match('/^rename\s+table\b/i', $statement) !== 1) {
             return false;
         }
 
-        $rest = preg_replace('/^rename\s+table\s+/i', '', $statement);
-        if (!is_string($rest)) {
-            return false;
-        }
-        $parts = preg_split('/\s*,\s*|\s+to\s+/i', $rest) ?: [];
+        $rest = Preg::replace('/^rename\s+table\s+/i', '', $statement);
+        $parts = Preg::split('/\s*,\s*|\s+to\s+/i', $rest) ?: [];
         foreach ($parts as $target) {
             if (self::targetIsGuarded($target)) {
                 return true;
@@ -150,11 +149,15 @@ final class AuditTableWriteGuard
 
     private static function targetIsGuarded(string $target): bool
     {
-        if (preg_match('/`?([A-Za-z0-9_]+)`?\s*$/', trim($target), $match) !== 1) {
+        if (Preg::match('/`?([A-Za-z0-9_]+)`?\s*$/', trim($target), $match) !== 1) {
+            return false;
+        }
+        $name = $match[1] ?? null;
+        if (!is_string($name)) {
             return false;
         }
 
-        return in_array(strtolower($match[1]), self::TABLES, true);
+        return in_array(strtolower($name), self::TABLES, true);
     }
 
 
@@ -163,7 +166,7 @@ final class AuditTableWriteGuard
      */
     private static function startsWithMutation(string $statement): bool
     {
-        return preg_match('/^(?:update|delete|replace|truncate|drop|alter|rename)\b/i', $statement) === 1;
+        return Preg::match('/^(?:update|delete|replace|truncate|drop|alter|rename)\b/i', $statement) === 1;
     }
 
     /**
@@ -171,11 +174,11 @@ final class AuditTableWriteGuard
      */
     private static function commonTableExpressionMutates(string $statement): bool
     {
-        if (preg_match('/^with\b/i', $statement) !== 1) {
+        if (Preg::match('/^with\b/i', $statement) !== 1) {
             return false;
         }
 
-        return preg_match('/\b(?:update|delete|replace|truncate)\b/i', self::withoutParentheses($statement)) === 1;
+        return Preg::match('/\b(?:update|delete|replace|truncate)\b/i', self::withoutParentheses($statement)) === 1;
     }
 
     /**
@@ -183,7 +186,7 @@ final class AuditTableWriteGuard
      */
     private static function unwrapIdentifierParentheses(string $sql): string
     {
-        $unwrapped = preg_replace(
+        $unwrapped = Preg::replace(
             '/\(\s*((?:`[^`]+`|[A-Za-z0-9_]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_]+))?)\s*\)/',
             ' $1 ',
             $sql,

@@ -14,6 +14,8 @@ declare(strict_types=1);
 
 namespace OpenEMR\Services\LBF;
 
+use Composer\Pcre\Preg;
+
 final class StatementParagraph
 {
     /**
@@ -27,7 +29,7 @@ final class StatementParagraph
             if ($s === '') {
                 continue;
             }
-            if (preg_match('/[.!?]["\'\x{201C}\x{201D}\x{2018}\x{2019}]?$/u', $s) !== 1) {
+            if (Preg::match('/[.!?]["\'\x{201C}\x{201D}\x{2018}\x{2019}]?$/u', $s) !== 1) {
                 $s .= '.';
             }
             $sentences[] = $s;

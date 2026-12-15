@@ -130,8 +130,8 @@ class ActiveMedicationListEligibilityTest extends TestCase
         $this->assertStringContainsString('10', $ended['dose']);
 
         $globals = OEGlobalsBag::getInstance();
-        $previousEnable = $globals->get('erx_enable');
-        $previousDisplay = $globals->get('erx_medication_display');
+        $previousEnable = $globals->getBoolean('erx_enable');
+        $previousDisplay = $globals->getBoolean('erx_medication_display');
         $globals->set('erx_enable', '1');
         $globals->set('erx_medication_display', '1');
         try {
