@@ -36,6 +36,20 @@ final readonly class AuditLogGrantPlan
         }
     }
 
+    public static function accepts(string $database, string $user, string $host): bool
+    {
+        if (Preg::match('/^[A-Za-z0-9_$-]+$/', $database) !== 1) {
+            return false;
+        }
+        foreach ([$user, $host] as $name) {
+            if (Preg::match('/^[A-Za-z0-9_.:%-]+$/', $name) !== 1) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static function assertPart(string $name, string $pattern, string $message): void
     {
         if ($pattern === '') {
@@ -83,6 +97,36 @@ final readonly class AuditLogGrantPlan
         }
 
         return $statements;
+    }
+
+    /**
+     * Skip a trigger whose table is not installed yet. The chain table
+     * arrives with the chain schema, and a missing table is not a failure.
+     *
+     * @param list<string> $statements
+     * @param list<string> $tables
+     * @return list<string>
+     */
+    public static function triggersForKnownTables(array $statements, array $tables): array
+    {
+        $known = [];
+        foreach ($tables as $table) {
+            $known[strtolower($table)] = true;
+        }
+        $kept = [];
+        foreach ($statements as $statement) {
+            $table = null;
+            if (Preg::match('/\bON\s+`([A-Za-z0-9_]+)`/i', $statement, $match) === 1) {
+                $captured = $match[1] ?? null;
+                $table = is_string($captured) ? $captured : null;
+            }
+            if (is_string($table) && !isset($known[strtolower($table)])) {
+                continue;
+            }
+            $kept[] = $statement;
+        }
+
+        return $kept;
     }
 
     /**

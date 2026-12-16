@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Tests\Isolated\Common\Logging\Audit;
 
+use OpenEMR\Common\Database\SqlQueryException;
 use OpenEMR\Common\Logging\Audit\AuditChain;
 use OpenEMR\Common\Logging\Audit\AuditChainChecker;
 use OpenEMR\Common\Logging\Audit\AuditChainFailure;
@@ -123,6 +124,28 @@ class AuditChainReaderTest extends TestCase
     }
 
     /**
+     * Two rows before a quiet day stay valid. The row next to the gap
+     * is linked from the row before it, not from the start of the chain.
+     */
+    public function testAnEmptyWindowKeepsTheLinkBeforeTheQuietDay(): void
+    {
+        $first = AuditChain::link(AuditChain::genesis(), '1', '', self::KEY);
+        $second = AuditChain::link($first, '2', '', self::KEY);
+        $third = AuditChain::link($second, '3', '', self::KEY);
+        $rows = new ScriptedChainRows(
+            [
+                'MIN(c.log_id)' => ['min_id' => null, 'max_id' => null],
+                'l.date < ?' => ['log_id' => '2', 'checksum' => '', 'chain' => $second],
+                'c.log_id < ?' => ['chain' => $first],
+                'l.date > ?' => ['log_id' => '3', 'checksum' => '', 'chain' => $third],
+            ],
+            [],
+        );
+
+        $this->assertSame([], $this->readerKinds($rows));
+    }
+
+    /**
      * An anchor whose stored chain was replaced is a deleted tail.
      */
     public function testTheReaderReportsARewoundAnchor(): void
@@ -144,6 +167,30 @@ class AuditChainReaderTest extends TestCase
             [AuditChainFailure::Anchor],
             $this->readerKinds($rows),
         );
+    }
+
+
+    public function testAPermissionFailureIsNotAnUpgrade(): void
+    {
+        $failure = new SqlQueryException('SELECT 1', 'SELECT command denied', 1142, null, 'SELECT command denied');
+
+        self::assertSame(AuditChainFailure::Read, AuditChainReader::kindForQueryFailure($failure));
+    }
+
+    public function testAMissingTableIsAnUpgrade(): void
+    {
+        $failure = new SqlQueryException("SHOW TABLES", "Table 'openemr.log_chain_anchor' doesn't exist", 1146);
+
+        self::assertSame(AuditChainFailure::Upgrade, AuditChainReader::kindForQueryFailure($failure));
+    }
+
+    public function testAMismatchShowsTheRecomputedDigest(): void
+    {
+        $values = ['2026-01-01', 'login'];
+        $stored = AuditChain::boundedChecksum(['other']);
+
+        self::assertSame(AuditChain::boundedChecksum($values), AuditChain::digestForDisplay($stored, $values));
+        self::assertSame($stored, AuditChain::digestForDisplay($stored, ['other']));
     }
 
     /**
@@ -172,15 +219,15 @@ class AuditChainReaderTest extends TestCase
 /**
  * Returns the first scripted row whose SQL fragment is in the query.
  */
-final class ScriptedChainRows implements AuditChainRows
+final readonly class ScriptedChainRows implements AuditChainRows
 {
     /**
      * @param array<string, array<string, mixed>|null> $ones
      * @param array<string, list<array<string, mixed>>> $manys
      */
     public function __construct(
-        private readonly array $ones,
-        private readonly array $manys,
+        private array $ones,
+        private array $manys,
     ) {
     }
 

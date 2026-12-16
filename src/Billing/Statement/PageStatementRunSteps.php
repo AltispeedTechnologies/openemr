@@ -51,7 +51,7 @@ final readonly class PageStatementRunSteps implements StatementRunSteps
         return ($this->buildStatement)($stmt);
     }
 
-    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): void
+    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): ?int
     {
         $category = QueryUtils::querySingleRow('SELECT id FROM categories WHERE name = ?', ['Invoices']);
         $categoryId = is_array($category) && is_numeric($category['id'] ?? null) ? (int) $category['id'] : 0;

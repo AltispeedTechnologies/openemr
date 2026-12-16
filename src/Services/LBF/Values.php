@@ -81,7 +81,7 @@ final class Values
             return null;
         }
         $text = trim(Preg::replace('/(?:\s*%|\s*mm\s*hg)\s*$/i', '', $text));
-        $number = '-?(?:\d+(?:\.\d+)?|\.\d+)';
+        $number = '[+-]?(?:\d+\.?\d*|\.\d+)';
         if (Preg::match('/^(' . $number . ')$/', $text, $single) === 1 && isset($single[1])) {
             $numberValue = (float) $single[1];
 

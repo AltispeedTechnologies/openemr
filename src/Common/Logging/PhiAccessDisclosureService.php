@@ -17,6 +17,8 @@ declare(strict_types=1);
 
 namespace OpenEMR\Common\Logging;
 
+use OpenEMR\Common\Database\QueryUtils;
+
 final class PhiAccessDisclosureService
 {
     public function record(
@@ -27,7 +29,7 @@ final class PhiAccessDisclosureService
         mixed $description,
         mixed $user,
     ): void {
-        sqlInsertClean_audit(
+        $this->write(
             'INSERT INTO extended_log (date, event, user, recipient, patient_id, description) VALUES (?, ?, ?, ?, ?, ?)',
             [
                 self::text($date),
@@ -40,6 +42,10 @@ final class PhiAccessDisclosureService
         );
     }
 
+    /**
+     * True when this patient owns the disclosure.
+     * A row that already holds these values still belongs to the patient.
+     */
     public function update(
         mixed $date,
         mixed $event,
@@ -47,8 +53,8 @@ final class PhiAccessDisclosureService
         mixed $description,
         mixed $id,
         mixed $patientId,
-    ): void {
-        sqlInsertClean_audit(
+    ): bool {
+        $affected = $this->write(
             'UPDATE extended_log SET event = ?, date = ?, recipient = ?, description = ? WHERE id = ? AND patient_id = ?',
             [
                 self::text($event),
@@ -59,14 +65,53 @@ final class PhiAccessDisclosureService
                 self::id($patientId),
             ],
         );
+        if ($affected > 0) {
+            return true;
+        }
+
+        return $this->owns($id, $patientId);
     }
 
-    public function delete(mixed $id, mixed $patientId): void
+    /**
+     * True when extended_log still has this id for this patient.
+     */
+    private function owns(mixed $id, mixed $patientId): bool
     {
-        sqlInsertClean_audit(
+        $row = QueryUtils::querySingleRow(
+            <<<'SQL'
+            SELECT id
+            FROM extended_log
+            WHERE id = ? AND patient_id = ?
+            SQL,
+            [self::id($id), self::id($patientId)],
+            log: false,
+        );
+
+        return is_array($row);
+    }
+
+    /**
+     * True when the disclosure id belongs to this patient and the row was removed.
+     */
+    public function delete(mixed $id, mixed $patientId): bool
+    {
+        $affected = $this->write(
             'DELETE FROM extended_log WHERE id = ? AND patient_id = ?',
             [self::id($id), self::id($patientId)],
         );
+
+        return $affected > 0;
+    }
+
+    /**
+     * @param list<int|string> $binds
+     */
+    private function write(string $sql, array $binds): int
+    {
+        QueryUtils::sqlStatementThrowException($sql, $binds, noLog: true);
+        $affected = QueryUtils::affectedRows();
+
+        return is_int($affected) ? $affected : 0;
     }
 
     private static function text(mixed $value): string

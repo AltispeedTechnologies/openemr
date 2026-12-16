@@ -140,7 +140,28 @@ class StatementRunTest extends TestCase
         $this->assertSame(1, $result->statementsWritten);
         $this->assertSame('statement 2|', $result->output);
         $this->assertSame([[2, 'statement 2|']], $this->steps->saved);
+        $this->assertSame([true], $this->steps->screenCopies);
         $this->assertSame([[21]], $this->steps->recorded);
+    }
+
+    public function testAnAddressThatDoesNotFitIsLoggedAndNotStatemented(): void
+    {
+        $this->steps->owed = [101 => 30.0, 201 => 40.0];
+        $this->steps->addressFailsFor = [1];
+
+        $result = $this->runStatements(
+            [self::invoice(1, 11, 101, '2026-03-04'), self::invoice(2, 21, 201, '2026-05-01', 'Bob', 'Owes')],
+            StatementDelivery::Print
+        );
+
+        $this->assertSame(['Ann Credit'], $result->skippedAddress);
+        $this->assertSame(1, $result->statementsWritten);
+        $this->assertSame([[21]], $this->steps->recorded);
+        $this->assertSame([[
+            'warning',
+            'Statement not sent: the address does not fit the envelope window',
+            ['pid' => 1, 'encounters' => [11], 'delivery' => 'Print'],
+        ]], $this->logger->records);
     }
 
     public function testAnEmptyStatementIsNotEmailed(): void
@@ -298,6 +319,14 @@ final class FakeStatementRunSteps implements StatementRunSteps
     public array $portal = [];
     /** @var list<list<int>> */
     public array $recorded = [];
+    /** @var list<array{int, string, list<array{int, int, string}>, ?int}> pid, delivery, visits, document id */
+    public array $logged = [];
+    private int $nextDocumentId = 500;
+    public bool $saveFails = false;
+    /** @var list<int> */
+    public array $addressFailsFor = [];
+    /** @var list<bool> */
+    public array $screenCopies = [];
 
     public function appendInvoice(array &$stmt, int $pid, int $encounter, string $serviceDate, int $notice): void
     {
@@ -318,12 +347,17 @@ final class FakeStatementRunSteps implements StatementRunSteps
     {
         $this->built[] = $stmt;
         $pid = is_numeric($stmt['pid'] ?? null) ? (int) $stmt['pid'] : 0;
+        if (in_array($pid, $this->addressFailsFor, true) && ($stmt['screen_copy'] ?? false) !== true) {
+            throw new \OpenEMR\Billing\Statement\StatementAddressException('The address does not fit the envelope window');
+        }
         return in_array($pid, $this->emptyFor, true) ? '' : 'statement ' . $pid . '|';
     }
 
-    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): void
+    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): int
     {
         $this->saved[] = [$pid, $statement];
+        $this->screenCopies[] = $screenCopy;
+        return $this->nextDocumentId++;
     }
 
     public function email(int $pid, string $statement): void

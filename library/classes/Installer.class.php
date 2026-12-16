@@ -813,6 +813,7 @@ $config = ' . $configMarker . '; /////////////
         }
         // @codeCoverageIgnoreEnd
 
+        // The rewrite above is invisible until the cached read is dropped.
         $siteDir = dirname($this->conffile);
         if ($siteDir !== '' && $siteDir !== '.') {
             \OpenEMR\BC\DatabaseConnectionOptions::forget($siteDir);
@@ -1649,6 +1650,8 @@ $config = ' . $configMarker . '; /////////////
             return false;
         }
 
+        $this->provisionAuditChainKey();
+
         return true;
     }
 
@@ -1661,14 +1664,73 @@ $config = ' . $configMarker . '; /////////////
      */
     public function installAuditTriggers(): int
     {
+        $known = [];
+        foreach (['log', 'log_comment_encrypt', 'log_chain_anchor'] as $table) {
+            if ($this->auditTableIsPresent($table)) {
+                $known[] = $table;
+            }
+        }
         $failures = 0;
-        foreach (\OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggerStatements() as $sql) {
-            if ($this->execute_sql($sql, false) === false) {
+        $statements = \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggersForKnownTables(
+            \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggerStatements(),
+            $known,
+        );
+        foreach ($statements as $sql) {
+            if ($this->execute_sql($sql) === false) {
                 $failures++;
             }
         }
 
         return $failures;
+    }
+
+    /**
+     * The anchor trigger is created only after its table exists.
+     */
+    private function auditTableIsPresent(string $table): bool
+    {
+        if (\Composer\Pcre\Preg::match('/^[A-Za-z0-9_]+$/', $table) !== 1) {
+            return false;
+        }
+        $result = $this->execute_sql(
+            "SELECT TABLE_NAME FROM information_schema.TABLES"
+            . " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . $table . "'",
+        );
+        if (!$result instanceof \mysqli_result) {
+            return false;
+        }
+        $found = $result->num_rows > 0;
+        $result->free();
+
+        return $found;
+    }
+
+    /**
+     * A new ledger gets a chain key. A copied ledger that already has
+     * links does not, so a missing key is not replaced.
+     */
+    private function provisionAuditChainKey(): void
+    {
+        if (!$this->dbh instanceof \mysqli) {
+            return;
+        }
+        $siteDir = $GLOBALS['OE_SITE_DIR'] ?? '';
+        if (!is_string($siteDir) || $siteDir === '') {
+            return;
+        }
+        $alreadyChained = false;
+        try {
+            $result = $this->dbh->query(
+                "SELECT 1 FROM log_comment_encrypt WHERE version >= 5 AND chain IS NOT NULL AND chain <> '' LIMIT 1"
+            );
+            $alreadyChained = $result instanceof \mysqli_result && $result->fetch_row() !== null;
+            if ($result instanceof \mysqli_result) {
+                $result->free();
+            }
+        } catch (\mysqli_sql_exception) {
+            return;
+        }
+        \OpenEMR\Common\Logging\Audit\AuditChainKey::provisionOpenLedger($siteDir, $alreadyChained);
     }
 
     /**

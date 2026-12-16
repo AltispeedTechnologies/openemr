@@ -74,9 +74,6 @@ final readonly class OpenForm
             return;
         }
 
-        PatientSessionUtil::setPid($pid);
-        EncounterSessionUtil::setEncounter((string) $encounter);
-
         $webroot = OEGlobalsBag::getInstance()->getWebRoot();
         if ($dest === 'print') {
             $url = $webroot . '/interface/forms/LBF/printable.php?formname=' . rawurlencode($formId)
@@ -87,6 +84,8 @@ final readonly class OpenForm
             return;
         }
 
+        PatientSessionUtil::setPid($pid);
+        EncounterSessionUtil::setEncounter((string) $encounter);
         $url = $webroot . '/interface/patient_file/encounter/encounter_top.php?set_encounter='
             . rawurlencode((string) $encounter)
             . '&set_pid=' . rawurlencode((string) $pid);

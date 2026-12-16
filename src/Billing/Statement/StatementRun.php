@@ -106,7 +106,7 @@ final readonly class StatementRun
                 $skippedAddress[] = $patient;
                 $this->logger->warning('Statement not sent: the address does not fit the envelope window', [
                     'pid' => $pid,
-                    'encounters' => $encounterIds,
+                    'encounters' => array_map(static fn(StatementVisit $visit): int => $visit->invoiceId, $visits),
                     'delivery' => $delivery->name,
                 ]);
                 continue;
@@ -134,6 +134,23 @@ final readonly class StatementRun
                     $emailFailures[] = $patient . ': ' . $e->getMessage();
                     continue;
                 }
+            }
+            $output .= $statement;
+            $written++;
+            try {
+                $documentId = $this->steps->saveDocument(
+                    $pid,
+                    $visible,
+                    $delivery === StatementDelivery::Email
+                );
+            } catch (\Throwable $e) {
+                // An emailed statement already went out: count and log it without a
+                // document before the failure stops the run. A printed or downloaded
+                // one never does, as the failure stops the batch too.
+                if ($toRecord !== [] && $delivery === StatementDelivery::Email) {
+                    $this->steps->recordStatement($pid, $delivery, $toRecord, null);
+                }
+                throw $e;
             }
             if ($toRecord !== []) {
                 $this->steps->recordStatementRun($toRecord);
@@ -241,6 +258,16 @@ final readonly class StatementRun
             $onlyPatient = ['firstName' => self::string($invoices[0], 'fname'), 'pid' => self::int($invoices[0], 'pid')];
         }
         return new StatementRunResult($output, $written, $skipped, $belowMinimum, $emailFailures, $skippedAddress, $portalError, $onlyPatient);
+    }
+
+    /**
+     * The statement's amount due so far.
+     *
+     * @param array<string, mixed> $stmt
+     */
+    private static function amount(array $stmt): float
+    {
+        return is_numeric($stmt['amount'] ?? null) ? (float) $stmt['amount'] : 0.0;
     }
 
     /**

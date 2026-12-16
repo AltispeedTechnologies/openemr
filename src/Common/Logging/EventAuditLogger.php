@@ -52,41 +52,44 @@ class EventAuditLogger implements AuditLoggerInterface
         // IMPORTANT: this connection must be separate from the main application
         // connection. See notes in LogTablesSink and BreakglassChecker.
         // A dedicated account that cannot connect must not swallow every row.
-        // The factory call stays in openSeparateAuditConnection(). The
-        // deprecation baseline counts call sites, and a second one fails.
         // A database that is refusing connections must not replace the page.
+        // The factory call stays in openSeparateAuditConnection().
         try {
             $auditConn = self::openSeparateAuditConnection($opts);
+            if ($opts->user !== $appOpts->user) {
+                try {
+                    $auditConn->executeQuery('SELECT 1');
+                    $auditConn->close();
+                } catch (\Doctrine\DBAL\Exception $failure) {
+                    ServiceContainer::getLogger()->error('The audit database account could not connect', [
+                        'exception' => $failure::class,
+                    ]);
+                    try {
+                        $auditConn->close();
+                    } catch (\Doctrine\DBAL\Exception $closeFailure) {
+                        ServiceContainer::getLogger()->error('The audit database account could not be closed', [
+                            'exception' => $closeFailure::class,
+                        ]);
+                    }
+                    $auditConn = self::openSeparateAuditConnection($appOpts);
+                    $auditConn->close();
+                }
+            } else {
+                $auditConn->close();
+            }
         } catch (\Doctrine\DBAL\Exception $failure) {
             ServiceContainer::getLogger()->error('The audit database connection could not be opened', [
                 'exception' => $failure,
             ]);
 
-            return self::loggerWithoutAuditDatabase();
-        }
-        if ($opts->user !== $appOpts->user) {
-            try {
-                $auditConn->executeQuery('SELECT 1');
-                $auditConn->close();
-            } catch (\Doctrine\DBAL\Exception $failure) {
-                ServiceContainer::getLogger()->error('The audit database account could not connect', [
-                    'exception' => $failure::class,
-                ]);
-                try {
-                    $auditConn->close();
-                } catch (\Doctrine\DBAL\Exception $closeFailure) {
-                    ServiceContainer::getLogger()->error('The audit database account could not be closed', [
-                        'exception' => $closeFailure::class,
-                    ]);
-                }
-                $auditConn = self::openSeparateAuditConnection($appOpts);
-                $auditConn->close();
+            $logger = self::loggerWithoutAuditDatabase();
+            if (!$logger instanceof static) {
+                throw new \LogicException('The audit logger could not be built');
             }
-        } else {
-            // The application account is the audit account. Do not keep the
-            // second session open until the first audit write.
-            $auditConn->close();
+
+            return $logger;
         }
+
 
         $sinks = [];
         $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site);
@@ -137,6 +140,9 @@ class EventAuditLogger implements AuditLoggerInterface
         );
     }
 
+    private SelectRequestSummary $pendingSelects;
+
+    private bool $queryFlushArmed = false;
 
     /**
      * The audit row is written on its own connection, so rolling back the
@@ -146,10 +152,6 @@ class EventAuditLogger implements AuditLoggerInterface
     {
         return DatabaseConnectionFactory::createDbal($opts, false);
     }
-
-    private SelectRequestSummary $pendingSelects;
-
-    private bool $queryFlushArmed = false;
 
     public function __construct(
         private readonly Audit\SinkInterface $sink,
@@ -582,7 +584,7 @@ class EventAuditLogger implements AuditLoggerInterface
     {
         $statement = trim((string) $statement);
 
-        if (preg_match(self::TRANSACTION_CONTROL_PATTERN, $statement) === 1) {
+        if (Preg::match(self::TRANSACTION_CONTROL_PATTERN, $statement) === 1) {
             return;
         }
 
@@ -601,7 +603,7 @@ class EventAuditLogger implements AuditLoggerInterface
         // A clinical read that also names those tables still has to be
         // recorded.
         if (self::readsWithoutWriting($statement)) {
-            $readTables = self::outerReadTables($statement);
+            $readTables = self::outerReadTables($statement, true);
             $onlyChain = $readTables !== [];
             foreach ($readTables as $readTable) {
                 if ($readTable !== 'log_comment_encrypt' && $readTable !== 'log_chain_anchor') {
@@ -617,7 +619,7 @@ class EventAuditLogger implements AuditLoggerInterface
         /* Determine the query type (select, update, insert, delete). */
         $classified = self::sqlFromOuterVerb($statement);
         $querytype = "select";
-        $querytypes = ["select", "update", "insert", "delete", "replace"];
+        $querytypes = ["select", "update", "insert", "delete", "replace", "alter"];
         foreach ($querytypes as $qtype) {
             if (stripos($classified, $qtype) === 0) {
                 $querytype = $qtype;
@@ -641,6 +643,7 @@ class EventAuditLogger implements AuditLoggerInterface
         /* When searching for table names, truncate the SQL statement,
          * removing any WHERE, SET, or VALUE clauses.
          */
+        $scanSql = $classified;
         $truncated_sql = str_replace("\n", " ", $classified);
         if ($querytype == "select") {
             $startwhere = stripos($truncated_sql, " where ");
@@ -668,7 +671,7 @@ class EventAuditLogger implements AuditLoggerInterface
         $writeTarget = $querytype === 'select' ? '' : self::mutationTarget($classified);
         $primaryTable = $writeTarget !== ''
             ? $writeTarget
-            : self::outerFromTable($truncated_sql);
+            : self::outerFromTable($scanSql);
         // The table after FROM is the read. A joined users row must not
         // replace an unknown form table, and a known table named there
         // wins over a table that only appears later in the statement.
@@ -679,7 +682,7 @@ class EventAuditLogger implements AuditLoggerInterface
             $matchedTable = $primaryTable;
             $eventCategory = self::LOG_TABLES[$primaryTable];
             if ($querytype === 'select' && $eventCategory === EventCategory::SecurityAdministration) {
-                $joined = $this->joinedClinicalTable($truncated_sql) ?? self::clinicalTableInAnyBranch($statement);
+                $joined = $this->joinedClinicalTable($scanSql) ?? self::clinicalTableInAnyBranch($statement);
                 if ($joined !== null) {
                     $matchedTable = $joined;
                     $eventCategory = self::LOG_TABLES[$joined] ?? EventCategory::PatientRecord;
@@ -700,13 +703,24 @@ class EventAuditLogger implements AuditLoggerInterface
                 }
             }
             // A form table counts only when the statement names no known table.
+            $formTable = null;
             if ($matchedTable === '' && Preg::match('/\b(form_[a-z0-9_]+)/i', $truncated_sql, $formMatch) === 1) {
-                $formTable = $formMatch[1] ?? null;
-                if (!is_string($formTable)) {
-                    $formTable = '';
-                }
+                $captured = $formMatch[1] ?? null;
+                $formTable = is_string($captured) ? $captured : null;
+            }
+            if (is_string($formTable)) {
                 $matchedTable = strtolower($formTable);
                 $eventCategory = EventCategory::PatientRecord;
+                $category = $this->eventCategoryFinder($comments, $eventCategory->value, $matchedTable);
+            }
+        }
+
+        // A WITH name is not a table. The body of that expression still is.
+        if ($querytype === 'select' && $matchedTable === '') {
+            $nested = self::clinicalTableInAnyBranch($statement);
+            if (is_string($nested) && $nested !== '') {
+                $matchedTable = $nested;
+                $eventCategory = self::LOG_TABLES[$nested] ?? EventCategory::PatientRecord;
                 $category = $this->eventCategoryFinder($comments, $eventCategory->value, $matchedTable);
             }
         }
@@ -780,23 +794,126 @@ class EventAuditLogger implements AuditLoggerInterface
      * security table.
      */
     /**
-     * The table a write changes. A joined table is not that target.
+     * The table a write changes. A joined UPDATE uses the tables named
+     * by the SET assignments. An insert, replace, or delete uses the
+     * first table.
      */
     private static function mutationTarget(string $sql): string
     {
+        $flat = ltrim($sql);
+        $assigned = self::assignedUpdateTables($flat);
+        if ($assigned !== []) {
+            foreach ($assigned as $table) {
+                if ($table !== 'users') {
+                    return $table;
+                }
+            }
+
+            return $assigned[0];
+        }
+
+        return self::firstWriteTable($flat);
+    }
+
+    /**
+     * Tables named by SET assignments on an UPDATE. An unqualified
+     * assignment keeps the first table. A clinical assignment wins over
+     * users when both are written.
+     *
+     * @return list<string>
+     */
+    private static function assignedUpdateTables(string $sql): array
+    {
+        if (Preg::match('/^update\b/i', $sql) !== 1) {
+            return [];
+        }
+        $setAt = stripos($sql, ' set ');
+        if ($setAt === false) {
+            return [];
+        }
+        $head = substr($sql, 0, $setAt);
+        $assignments = substr($sql, $setAt + 5);
+        $whereAt = stripos($assignments, ' where ');
+        if ($whereAt !== false) {
+            $assignments = substr($assignments, 0, $whereAt);
+        }
+        $aliases = self::updateAliases($head);
+        if (Preg::matchAll(
+            '/(?:^|,)\s*(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?\s*\.\s*`?[A-Za-z0-9_]+`?\s*=/i',
+            $assignments,
+            $matches,
+        ) < 1) {
+            return [];
+        }
+        $names = $matches[1] ?? null;
+        if (!is_array($names)) {
+            return [];
+        }
+        $tables = [];
+        foreach ($names as $name) {
+            if (!is_string($name) || $name === '') {
+                continue;
+            }
+            $key = strtolower($name);
+            $tables[] = $aliases[$key] ?? $key;
+        }
+
+        return $tables;
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private static function updateAliases(string $head): array
+    {
+        $aliases = [];
+        if (Preg::matchAll(
+            '/(?:\bupdate\b|\bjoin\b)\s+(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?(?:\s+(?:as\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?)?/i',
+            $head,
+            $matches,
+        ) < 1) {
+            return $aliases;
+        }
+        $tables = $matches[1] ?? null;
+        $aliasGroup = $matches[2] ?? null;
+        if (!is_array($tables)) {
+            return $aliases;
+        }
+        $stop = ['on', 'join', 'set', 'left', 'right', 'inner', 'outer', 'cross', 'straight_join', 'where', 'natural'];
+        foreach ($tables as $index => $tableName) {
+            if (!is_string($tableName) || $tableName === '') {
+                continue;
+            }
+            $table = strtolower($tableName);
+            $aliases[$table] = $table;
+            $aliasName = is_array($aliasGroup) ? ($aliasGroup[$index] ?? null) : null;
+            if (!is_string($aliasName) || $aliasName === '') {
+                continue;
+            }
+            $alias = strtolower($aliasName);
+            if (!in_array($alias, $stop, true)) {
+                $aliases[$alias] = $table;
+            }
+        }
+
+        return $aliases;
+    }
+
+    private static function firstWriteTable(string $sql): string
+    {
         if (Preg::match(
-            '/^(?:update|insert|replace|delete)(?:\s+(?:low_priority|delayed|ignore|quick))*\s+(?:into\s+|from\s+)?(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?/i',
+            '/^(?:update|insert|replace|delete|alter)(?:\s+(?:low_priority|delayed|ignore|quick|table))*\s+(?:into\s+|from\s+)?(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?/i',
             ltrim($sql),
             $match,
         ) !== 1) {
             return '';
         }
-        $target = $match[1] ?? null;
-        if (!is_string($target)) {
+        $table = $match[1] ?? null;
+        if (!is_string($table)) {
             return '';
         }
 
-        return strtolower($target);
+        return strtolower($table);
     }
 
     /**
@@ -1074,11 +1191,11 @@ class EventAuditLogger implements AuditLoggerInterface
      */
     private static function readsWithoutWriting(string $statement): bool
     {
-        if (preg_match('/^(?:select|show|explain|describe|desc|with)\b/i', $statement) !== 1) {
+        if (Preg::match('/^(?:select|show|explain|describe|desc|with)\b/i', $statement) !== 1) {
             return false;
         }
 
-        return preg_match('/\b(?:insert|update|delete|replace|alter|drop|truncate|rename)\b/i', $statement) !== 1;
+        return Preg::match('/\b(?:insert|update|delete|replace|alter|drop|truncate|rename)\b/i', $statement) !== 1;
     }
 
     /**
@@ -1165,7 +1282,7 @@ class EventAuditLogger implements AuditLoggerInterface
     /**
      * The page still runs. This request's audit rows are only in the error log.
      */
-    private static function loggerWithoutAuditDatabase(): static
+    private static function loggerWithoutAuditDatabase(): self
     {
         return new self(
             sink: new Audit\UnavailableAuditSink(),
@@ -1248,9 +1365,9 @@ class EventAuditLogger implements AuditLoggerInterface
      *               The id of the record which is
      *               to be edited.
      */
-    public function updateRecordedDisclosure($dates, $event, $recipient, $description, $disclosure_id, $patientId)
+    public function updateRecordedDisclosure($dates, $event, $recipient, $description, $disclosure_id, mixed $patientId): bool
     {
-        (new PhiAccessDisclosureService())->update($dates, $event, $recipient, $description, $disclosure_id, $patientId);
+        return (new PhiAccessDisclosureService())->update($dates, $event, $recipient, $description, $disclosure_id, $patientId);
     }
 
     /**
@@ -1258,9 +1375,9 @@ class EventAuditLogger implements AuditLoggerInterface
      *
      * @param $deletelid - The id of the record which is to be deleted.
      */
-    public function deleteDisclosure($deletelid, $patientId)
+    public function deleteDisclosure($deletelid, mixed $patientId): bool
     {
-        (new PhiAccessDisclosureService())->delete($deletelid, $patientId);
+        return (new PhiAccessDisclosureService())->delete($deletelid, $patientId);
     }
 
     /**

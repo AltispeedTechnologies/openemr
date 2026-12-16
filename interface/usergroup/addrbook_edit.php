@@ -641,7 +641,7 @@ if ($currentType !== '') {
         $rawId = $inactiveType['option_id'] ?? null;
         $inactiveId = is_string($rawId) ? AddressBookReferrerFields::asString($rawId) : '';
         if ($inactiveId !== '') {
-            $typeOptionsJs = " type_options_js[" . js_escape($inactiveId) . "]=" . js_escape(AddressBookReferrerFields::rowText($inactiveType['option_value'] ?? null)) . ";\n";
+            $typeOptionsJs = " type_options_js[" . js_escape($inactiveId) . "]=" . js_escape(AddressBookReferrerFields::optionValueText(AddressBookReferrerFields::rowText($inactiveType['option_value'] ?? null))) . ";\n";
         }
     }
 }

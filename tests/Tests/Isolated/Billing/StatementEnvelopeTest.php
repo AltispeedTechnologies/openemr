@@ -180,7 +180,7 @@ final class StatementEnvelopeTest extends TestCase
      */
     public function testLongLineWrapsAndShrinks(): void
     {
-        $long = 'Northwest Regional Specialty Billing Office Suite Number Twelve';
+        $long = 'Northwest Heart Institute of North Dakota Billing Office Suite';
         [$pt, $lines] = StatementEnvelope::fitLines([$long], 3.4, 1.0, 16.0);
         $this->assertNotEmpty($lines);
         $this->assertLessThanOrEqual(16.0, $pt);
@@ -362,7 +362,7 @@ final class StatementEnvelopeTest extends TestCase
     public function testFitLinesKeepsLastLineWhenClipping(): void
     {
         $lines = [
-            'Northwest Regional Specialty',
+            'Northwest Heart Institute',
             'PO Box 9',
             'Ste 200',
             'Bismarck ND 58501',
@@ -1035,6 +1035,24 @@ final class StatementEnvelopeTest extends TestCase
         $this->assertStringNotContainsString("\x1e", $visible);
         $this->assertStringContainsString("Clinic\n", $visible);
         $this->assertStringEndsWith("\014", $visible);
+    }
+
+    public function testALongPatientMessageWrapsOntoTheNextLine(): void
+    {
+        $message = 'Please call the billing office about this balance before the end of the month so we can help.';
+        $lines = StatementEnvelope::plainTextLines($message, 40);
+        $this->assertGreaterThan(1, count($lines));
+        $this->assertSame($message, implode(' ', $lines));
+        foreach ($lines as $line) {
+            $this->assertLessThanOrEqual(40, mb_strlen($line, 'UTF-8'));
+        }
+        $city = str_repeat(' ', 38) . 'Fargo, ND 58102';
+        $this->assertSame(
+            [str_repeat(' ', 5) . 'Fargo, ND 58102'],
+            StatementEnvelope::plainTextLines($city, 20),
+        );
+        $amount = str_repeat(' ', 38) . '12.50';
+        $this->assertSame([$amount], StatementEnvelope::plainTextLines($amount, 20));
     }
 
     public function testAnIndentedRemitLineKeepsTheCity(): void

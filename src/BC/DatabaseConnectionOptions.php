@@ -166,10 +166,10 @@ final readonly class DatabaseConnectionOptions
      */
     private static function &siteCache(): array
     {
-        /** @var array<string, self> $bySite */
-        static $bySite = [];
+        /** @var array<string, self> $sites */
+        static $sites = [];
 
-        return $bySite;
+        return $sites;
     }
 
     /**
