@@ -28,7 +28,9 @@ use OpenEMR\Common\Logging\Audit\SelectRequestSummary;
 use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Core\Traits\SingletonTrait;
+use Doctrine\DBAL\Exception as DbalException;
 use Psr\Clock\ClockInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Session\SessionInterface;
 
 /**
@@ -137,6 +139,7 @@ class EventAuditLogger implements AuditLoggerInterface
             config: $auditConfig,
             breakglassChecker: new BreakglassChecker($auditConn),
             clock: ServiceContainer::getClock(),
+            failureLogger: ServiceContainer::getLogger(),
         );
     }
 
@@ -159,6 +162,7 @@ class EventAuditLogger implements AuditLoggerInterface
         private readonly AuditConfig $config,
         private readonly BreakglassCheckerInterface $breakglassChecker,
         private readonly ClockInterface $clock,
+        private readonly ?LoggerInterface $failureLogger = null,
     ) {
         $this->pendingSelects = new SelectRequestSummary();
     }
@@ -364,21 +368,32 @@ class EventAuditLogger implements AuditLoggerInterface
         int $success,
         string $comments = '',
     ): void {
-        $this->recordLogItem(
-            $success,
-            $event,
-            $user,
-            $groupname,
-            $comments,
-            null,
-            $event,
-            'open-emr',
-            null,
-            null,
-            '',
-            null,
-            true,
-        );
+        try {
+            $this->recordLogItem(
+                $success,
+                $event,
+                $user,
+                $groupname,
+                $comments,
+                null,
+                $event,
+                'open-emr',
+                null,
+                null,
+                '',
+                null,
+                true,
+            );
+        } catch (DbalException $exception) {
+            $this->failureLogger?->error('Committed audit write failed', [
+                'event' => $event,
+                'user' => $user,
+                'group' => $groupname,
+                'success' => $success,
+                'comments' => $comments,
+                'exception' => $exception,
+            ]);
+        }
     }
 
     /**
@@ -845,15 +860,8 @@ class EventAuditLogger implements AuditLoggerInterface
         ) < 1) {
             return [];
         }
-        $names = $matches[1] ?? null;
-        if (!is_array($names)) {
-            return [];
-        }
         $tables = [];
-        foreach ($names as $name) {
-            if (!is_string($name) || $name === '') {
-                continue;
-            }
+        foreach ($matches[1] as $name) {
             $key = strtolower($name);
             $tables[] = $aliases[$key] ?? $key;
         }
@@ -874,20 +882,12 @@ class EventAuditLogger implements AuditLoggerInterface
         ) < 1) {
             return $aliases;
         }
-        $tables = $matches[1] ?? null;
-        $aliasGroup = $matches[2] ?? null;
-        if (!is_array($tables)) {
-            return $aliases;
-        }
         $stop = ['on', 'join', 'set', 'left', 'right', 'inner', 'outer', 'cross', 'straight_join', 'where', 'natural'];
-        foreach ($tables as $index => $tableName) {
-            if (!is_string($tableName) || $tableName === '') {
-                continue;
-            }
+        foreach ($matches[1] as $index => $tableName) {
             $table = strtolower($tableName);
             $aliases[$table] = $table;
-            $aliasName = is_array($aliasGroup) ? ($aliasGroup[$index] ?? null) : null;
-            if (!is_string($aliasName) || $aliasName === '') {
+            $aliasName = $matches[2][$index] ?? null;
+            if (!is_string($aliasName)) {
                 continue;
             }
             $alias = strtolower($aliasName);
@@ -988,7 +988,7 @@ class EventAuditLogger implements AuditLoggerInterface
                 $afterWith = true;
                 continue;
             }
-            if (in_array($word, ['select', 'update', 'insert', 'delete', 'replace'], true)) {
+            if (in_array($word, ['select', 'update', 'insert', 'delete', 'replace', 'alter'], true)) {
                 return substr($sql, $start);
             }
         }

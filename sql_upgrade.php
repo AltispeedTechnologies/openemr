@@ -581,9 +581,19 @@ header('Content-type: text/html; charset=utf-8');
                         echo "<p class='text-success'>" . $line . "...</p><br />\n";
                         $versionService->update($desiredVersion);
 
-                        echo "<p class='text-success'>" . text(\OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::ensure()) . "</p><br />\n";
-                        echo "<p class='text-success'>" . text(\OpenEMR\Common\Logging\Audit\AuditDatabaseAccountApplicator::ensure()) . "</p><br />\n"
-                        . "<p><p class='text-success'>" . xlt("Database and Access Control upgrade finished.") . "</p></p>\n";
+                        $triggerMessage = \OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::ensure();
+                        echo \OpenEMR\BC\ServiceContainer::getTwig()->render(
+                            'core/audit-trigger-status.html.twig',
+                            [
+                                'message' => $triggerMessage,
+                                'failed' => !str_starts_with($triggerMessage, 'Audit rows reject'),
+                            ],
+                        );
+                        echo \OpenEMR\BC\ServiceContainer::getTwig()->render(
+                            'core/audit-account-status.html.twig',
+                            ['message' => \OpenEMR\Common\Logging\Audit\AuditDatabaseAccountApplicator::ensure()],
+                        );
+                        echo "<p><p class='text-success'>" . xlt("Database and Access Control upgrade finished.") . "</p></p>\n";
                         echo "</div></body></html>\n";
                         exit();
                     }

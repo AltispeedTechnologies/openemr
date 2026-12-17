@@ -1665,12 +1665,17 @@ $config = ' . $configMarker . '; /////////////
     public function installAuditTriggers(): int
     {
         $known = [];
+        $failures = 0;
         foreach (['log', 'log_comment_encrypt', 'log_chain_anchor'] as $table) {
-            if ($this->auditTableIsPresent($table)) {
+            $present = $this->auditTableIsPresent($table);
+            if ($present === null) {
+                $failures++;
+                continue;
+            }
+            if ($present) {
                 $known[] = $table;
             }
         }
-        $failures = 0;
         $statements = \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggersForKnownTables(
             \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggerStatements(),
             $known,
@@ -1687,7 +1692,7 @@ $config = ' . $configMarker . '; /////////////
     /**
      * The anchor trigger is created only after its table exists.
      */
-    private function auditTableIsPresent(string $table): bool
+    private function auditTableIsPresent(string $table): ?bool
     {
         if (\Composer\Pcre\Preg::match('/^[A-Za-z0-9_]+$/', $table) !== 1) {
             return false;
@@ -1697,7 +1702,7 @@ $config = ' . $configMarker . '; /////////////
             . " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . $table . "'",
         );
         if (!$result instanceof \mysqli_result) {
-            return false;
+            return null;
         }
         $found = $result->num_rows > 0;
         $result->free();
@@ -1714,8 +1719,8 @@ $config = ' . $configMarker . '; /////////////
         if (!$this->dbh instanceof \mysqli) {
             return;
         }
-        $siteDir = $GLOBALS['OE_SITE_DIR'] ?? '';
-        if (!is_string($siteDir) || $siteDir === '') {
+        $siteDir = \OpenEMR\Core\OEGlobalsBag::getInstance()->getString('OE_SITE_DIR');
+        if ($siteDir === '') {
             return;
         }
         $alreadyChained = false;
