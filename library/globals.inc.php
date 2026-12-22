@@ -905,10 +905,10 @@ $GLOBALS_METADATA = [
         ],
 
         'addrbook_require_npi' => [
-            xl('Require NPI and a mailing address on Address Book persons'),
+            xl('Require NPI and a mailing address on External Provider and Specialist'),
             'bool',
             '1',
-            xl('Require a valid National Provider Identifier and a street, city, state, and postal code when saving an external person in the Address Book. NPI is the US HIPAA identifier issued by CMS/NPPES; it is not used outside the United States and is not tied to UI language. Turn this off for non-US sites. New installs default on. Upgrades insert the setting off and leave it off.')
+            xl('Require a valid National Provider Identifier and a street, city, state, and postal code when saving an External Provider or Specialist in the Address Book. Other and Care Coordination are not included. NPI is the US HIPAA identifier issued by CMS/NPPES; it is not used outside the United States and is not tied to UI language. Turn this off for non-US sites. New installs default on. Upgrades insert the setting off and leave it off.')
         ],
 
         'text_templates_enabled' => [
@@ -1422,7 +1422,7 @@ $GLOBALS_METADATA = [
                 'custom' => xl('Custom')
             ],
             'default',
-            xl('Fits printed and PDF statements to a double-window envelope. None keeps the stock layout and the physical remit address. Portal and email statements stay on screen and are not windowed, and a bad Custom envelope does not stop a portal or email run. The plain-text window positions are for the PDF download; a printer has its own offsets. #9 and #10 place their carton offsets on the paper size in Globals, measured from the bottom of that page. On Letter they are the US letter cuts. The folded sheet is taken to rest on the bottom of the envelope, so a #9 letter sheet can sit about 7/32 in below the flap. A site that still has its own statement.inc.php is not moved into the windows. Custom measurements that are blank or do not fit are refused for print and PDF instead of printing the stock layout.')
+            xl('Fits printed and PDF statements to a double-window envelope. None keeps the stock layout and the physical remit address. Portal and email statements stay on screen and are not windowed, and a bad Custom envelope does not stop a portal or email run. The plain-text window positions are for the PDF download; a printer has its own offsets. #9 and #10 place their carton offsets on the paper size in Globals, measured from the bottom of that page. On Letter they are the US letter cuts. The folded sheet is taken to rest on the bottom of the envelope, so a #9 letter sheet can sit about 7/32 in below the flap. A site that still has its own statement.inc.php is not moved into the windows. Custom measurements that are blank or do not fit are refused for print, PDF, and download instead of using the stock layout.')
         ],
 
         'statement_envelope_help' => [
@@ -3025,7 +3025,7 @@ $GLOBALS_METADATA = [
             ],
             'request',                        // one summary unless an administrator asks for every statement
             xl('Applies when SELECT logging is on.')
-                . ' ' . xl('One summary per user action records who, when, the patient, the page, and the tables read.')
+                . ' ' . xl('One summary per user action records who, when, the page, and the tables read. A patient-record read also records the open chart.')
                 . ' ' . xl('Every SELECT statement also keeps the query text. Use that to find a page that runs too many queries. It is not required for certification.')
         ],
 

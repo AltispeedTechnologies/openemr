@@ -92,9 +92,13 @@ class EventAuditLogger implements AuditLoggerInterface
             return $logger;
         }
 
+        $fallback = null;
+        if ($opts->user !== $appOpts->user) {
+            $fallback = static fn (): \Doctrine\DBAL\Connection => self::openSeparateAuditConnection($appOpts);
+        }
 
         $sinks = [];
-        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site);
+        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site, fallback: $fallback);
 
         $enableAtna = $bag->getBoolean('enable_atna_audit');
         if ($enableAtna) {
@@ -821,10 +825,18 @@ class EventAuditLogger implements AuditLoggerInterface
         $flat = ltrim($sql);
         $assigned = self::assignedUpdateTables($flat);
         if ($assigned !== []) {
+            $security = '';
             foreach ($assigned as $table) {
-                if ($table !== 'users') {
+                $category = self::LOG_TABLES[$table] ?? null;
+                if ($category !== EventCategory::SecurityAdministration) {
                     return $table;
                 }
+                if ($security === '') {
+                    $security = $table;
+                }
+            }
+            if ($security !== '') {
+                return $security;
             }
 
             return $assigned[0];
@@ -1232,15 +1244,26 @@ class EventAuditLogger implements AuditLoggerInterface
         }
 
         $summary = $this->pendingSelects->consume(AuditRequestLabel::fromServer()->label);
-        $this->recordLogItem(
-            $summary->success,
-            $summary->event,
-            $summary->user,
-            $summary->group,
-            $summary->comments,
-            $summary->patientId,
-            $summary->category,
-        );
+        try {
+            $this->recordLogItem(
+                $summary->success,
+                $summary->event,
+                $summary->user,
+                $summary->group,
+                $summary->comments,
+                $summary->patientId,
+                $summary->category,
+            );
+        } catch (DbalException $exception) {
+            $this->failureLogger?->error('The query summary could not be written', [
+                'event' => $summary->event,
+                'user' => $summary->user,
+                'group' => $summary->group,
+                'comments' => $summary->comments,
+                'patientId' => $summary->patientId,
+                'exception' => $exception,
+            ]);
+        }
     }
 
     private function armQueryFlush(): void

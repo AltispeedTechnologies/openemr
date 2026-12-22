@@ -1296,7 +1296,7 @@ body { margin: 0; padding: 0; }
             if ($word === '') {
                 continue;
             }
-            if (mb_strlen($word, 'UTF-8') > $maxChars) {
+            if (self::displayColumns($word) > $maxChars) {
                 if ($cur !== '') {
                     $out[] = $cur;
                     $cur = '';
@@ -1304,7 +1304,7 @@ body { margin: 0; padding: 0; }
                 $chars = mb_str_split($word, 1, 'UTF-8');
                 $piece = '';
                 foreach ($chars as $ch) {
-                    if ($piece !== '' && mb_strlen($piece, 'UTF-8') >= $maxChars) {
+                    if ($piece !== '' && self::displayColumns($piece) >= $maxChars) {
                         $out[] = $piece;
                         $piece = $ch;
                     } else {
@@ -1315,7 +1315,7 @@ body { margin: 0; padding: 0; }
                 continue;
             }
             $try = ($cur === '') ? $word : ($cur . ' ' . $word);
-            if (mb_strlen($try, 'UTF-8') <= $maxChars) {
+            if (self::displayColumns($try) <= $maxChars) {
                 $cur = $try;
             } else {
                 if ($cur !== '') {
@@ -1707,8 +1707,14 @@ body { margin: 0; padding: 0; }
         // A charge amount that fits once the indent is reduced stays on
         // that row. A message that ends in an amount and is still wider
         // than the sheet wraps, the same way any other wide line does.
-        if (Preg::match('/\d+\.\d{2}$/', $line) === 1 && self::displayColumns(ltrim($line)) <= $columns) {
-            return [$line];
+        if (Preg::match('/\d+\.\d{2}$/', $line) === 1) {
+            $text = ltrim($line);
+            if (self::displayColumns($text) <= $columns) {
+                $indent = self::displayColumns($line) - self::displayColumns($text);
+                $keep = min($indent, $columns - self::displayColumns($text));
+
+                return [str_repeat(' ', $keep) . $text];
+            }
         }
         $fitted = self::fitPlainTextLine($line, $columns);
         if (ltrim($fitted) === ltrim($line) && self::displayColumns($fitted) <= $columns) {

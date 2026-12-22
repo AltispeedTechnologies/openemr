@@ -55,6 +55,23 @@ final readonly class AuditDatabaseCredential
         return new self($user, $password);
     }
 
+    /**
+     * True when this process can create the credential file.
+     *
+     * A directory owned by another user looks missing to is_file() and must
+     * not be treated as a reason to rotate the database password.
+     */
+    public static function canStore(string $siteDir): bool
+    {
+        $directory = $siteDir . '/documents/logs_and_misc';
+        if (is_dir($directory)) {
+            return is_writable($directory);
+        }
+        $parent = dirname($directory);
+
+        return is_dir($parent) && is_writable($parent);
+    }
+
     public function write(string $siteDir): void
     {
         // Owner-only. A file created as root is not readable by the web

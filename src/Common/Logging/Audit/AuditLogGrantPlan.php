@@ -4,9 +4,8 @@
  * Statements that keep audit rows from being updated or deleted.
  *
  * A database-wide grant cannot be narrowed by revoking one table, so the
- * enforcement that works for the application account is a trigger. Creating
- * a separate audit account is included when the installer is allowed to
- * create users. Names that are not simple identifiers are refused.
+ * enforcement that works for the application account is a trigger. Names
+ * that are not simple identifiers are refused.
  *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
@@ -143,9 +142,8 @@ final readonly class AuditLogGrantPlan
         return [
             'CREATE USER IF NOT EXISTS ' . $audit . " IDENTIFIED BY '" . $password . "'",
             'ALTER USER ' . $audit . " IDENTIFIED BY '" . $password . "'",
-            'GRANT SELECT, INSERT ON ' . $database . '.`log` TO ' . $audit,
-            'GRANT SELECT, INSERT ON ' . $database . '.`log_comment_encrypt` TO ' . $audit,
-            'GRANT SELECT, INSERT, UPDATE ON ' . $database . '.`log_chain_anchor` TO ' . $audit,
+            'GRANT INSERT ON ' . $database . '.`log` TO ' . $audit,
+            'GRANT INSERT ON ' . $database . '.`log_comment_encrypt` TO ' . $audit,
             'GRANT INSERT ON ' . $database . '.`api_log` TO ' . $audit,
             'GRANT SELECT ON ' . $database . '.`gacl_aro` TO ' . $audit,
             'GRANT SELECT ON ' . $database . '.`gacl_groups_aro_map` TO ' . $audit,
