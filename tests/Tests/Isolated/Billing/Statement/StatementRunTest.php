@@ -142,6 +142,11 @@ class StatementRunTest extends TestCase
         $this->assertSame([[2, 'statement 2|']], $this->steps->saved);
         $this->assertSame([true], $this->steps->screenCopies);
         $this->assertSame([[21]], $this->steps->recorded);
+        $this->assertSame([[
+            'warning',
+            'Statement not sent: the address does not fit the envelope window',
+            ['pid' => 1, 'encounters' => [101], 'delivery' => 'Print'],
+        ]], $this->logger->records);
     }
 
     public function testAnAddressThatDoesNotFitIsLoggedAndNotStatemented(): void

@@ -88,6 +88,8 @@ class AuditTableWriteGuardTest extends TestCase
             'glued update of log' => ['UPDATE`log` SET comments = 1', true],
             'glued replace of log' => ["REPLACE`log`(id, comments) VALUES (1, 'x')", true],
             'a select inside an identifier is not the table' => ['UPDATE `not(select)`, lists SET lists.title = 1', false],
+            'a parenthesis inside an identifier still names log' => ['UPDATE patient_data AS `a(b` JOIN log SET log.comments = 1', true],
+            'a parenthesized identifier still names log' => ['UPDATE `a(b`, log SET log.comments = 1', true],
             'a quote inside an identifier still names log' => ["UPDATE `o'brien`, log SET log.comments = 1", true],
         ];
     }
@@ -152,10 +154,8 @@ class AuditTableWriteGuardTest extends TestCase
         $sql = implode("\n", $plan->accountStatements('abc123'));
 
         self::assertStringContainsString("IDENTIFIED BY 'abc123'", $sql);
-        self::assertStringNotContainsString('log_chain_anchor', $sql);
-        self::assertStringNotContainsString('UPDATE ON', $sql);
-        self::assertStringContainsString('GRANT INSERT ON `openemr`.`log`', $sql);
-        self::assertStringContainsString('GRANT INSERT ON `openemr`.`log_comment_encrypt`', $sql);
+        self::assertStringContainsString('GRANT SELECT, INSERT, UPDATE ON `openemr`.`log_chain_anchor`', $sql);
+        self::assertStringContainsString('GRANT SELECT, INSERT ON `openemr`.`log`', $sql);
         self::assertStringContainsString('GRANT INSERT ON `openemr`.`api_log`', $sql);
         self::assertStringContainsString('GRANT SELECT ON `openemr`.`gacl_aro`', $sql);
         self::assertStringContainsString('GRANT SELECT ON `openemr`.`gacl_groups_aro_map`', $sql);

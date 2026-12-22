@@ -38,17 +38,14 @@ readonly class LogTablesSink implements BatchSink
      * If $crypto is set, the api body data will be stored encrypted and
      * marked as such. If null, they will be blanked out.
      */
-    /**
-     * @param null|\Closure(): Connection $fallback opened with the application
-     *        account only when the dedicated account cannot connect
-     */
     public function __construct(
         private Connection $conn,
         private readonly string $chainKey = '',
         private AuditEventBuffer $buffer = new AuditEventBuffer(),
         private readonly ?string $siteDir = null,
         private readonly ?LoggerInterface $logger = null,
-        private ?\Closure $fallback = null,
+        /** @var null|\Closure(): Connection */
+        private readonly ?\Closure $fallback = null,
     ) {
     }
 
@@ -78,6 +75,7 @@ readonly class LogTablesSink implements BatchSink
         $chainKey = $this->resolvedChainKey();
         $previous = '';
         $anchorUpdated = false;
+        $attemptIds = [];
 
         try {
             $this->conn->beginTransaction();
@@ -101,7 +99,7 @@ readonly class LogTablesSink implements BatchSink
             foreach ($events as $event) {
                 $this->conn->executeStatement('SAVEPOINT audit_event');
                 try {
-                    $next = $this->write($event, $previous, $chainKey);
+                    $next = $this->write($event, $previous, $chainKey, $attemptIds);
                     $this->conn->executeStatement('RELEASE SAVEPOINT audit_event');
                     if ($next !== $previous) {
                         $previous = $next;
@@ -131,6 +129,17 @@ readonly class LogTablesSink implements BatchSink
                 if ($this->writeWithoutChain($events)) {
                     return;
                 }
+            }
+            $this->rollBackQuietly();
+            $landed = $this->attemptStored($attemptIds);
+            if ($landed === true || $landed === null) {
+                if ($landed === null) {
+                    $this->logUnclearCommit($failure);
+                }
+                $this->buffer->drain();
+                $this->releaseAuditConnection();
+
+                return;
             }
             $committed = $anchorUpdated ? $this->committedBatch($previous) : false;
             if ($committed !== false) {
@@ -211,12 +220,13 @@ readonly class LogTablesSink implements BatchSink
      */
     private function writeWithoutChain(array $events, string $reason = 'busy'): bool
     {
+        $attemptIds = [];
         try {
             $this->conn->beginTransaction();
             foreach ($events as $event) {
                 $this->conn->executeStatement('SAVEPOINT audit_event');
                 try {
-                    $this->write($event, '', '');
+                    $this->write($event, '', '', $attemptIds);
                     $this->conn->executeStatement('RELEASE SAVEPOINT audit_event');
                 } catch (DbalException $failure) {
                     $this->rollbackEventSavepoint($failure);
@@ -236,8 +246,18 @@ readonly class LogTablesSink implements BatchSink
             $this->releaseAuditConnection();
 
             return true;
-        } catch (DbalException) {
+        } catch (DbalException $failure) {
             $this->rollBackQuietly();
+            $landed = $this->attemptStored($attemptIds);
+            if ($landed === true || $landed === null) {
+                if ($landed === null) {
+                    $this->logUnclearCommit($failure);
+                }
+                $this->buffer->drain();
+                $this->releaseAuditConnection();
+
+                return true;
+            }
 
             return false;
         }
@@ -340,6 +360,33 @@ readonly class LogTablesSink implements BatchSink
     }
 
     /**
+     * True when one id from this unchained attempt is already stored.
+     * Null when the lookup itself fails. An empty attempt is false.
+     *
+     * @param list<string> $attemptIds
+     */
+    private function attemptStored(array $attemptIds): ?bool
+    {
+        if ($attemptIds === []) {
+            return false;
+        }
+        try {
+            if ($this->conn->isTransactionActive()) {
+                return false;
+            }
+            $marks = implode(', ', array_fill(0, count($attemptIds), '?'));
+            $row = $this->conn->fetchAssociative(
+                'SELECT log_id FROM log_comment_encrypt WHERE log_id IN (' . $marks . ') LIMIT 1',
+                $attemptIds,
+            );
+        } catch (DbalException) {
+            return null;
+        }
+
+        return is_array($row);
+    }
+
+    /**
      * True when this batch's last row holds the link just written.
      * A later writer may already have moved the anchor. False when that
      * row is absent. Null when the connection cannot say, which must not
@@ -411,7 +458,10 @@ readonly class LogTablesSink implements BatchSink
         return is_array($row);
     }
 
-    private function write(Event $event, string $previous, string $chainKey): string
+    /**
+     * @param list<string> $attemptIds
+     */
+    private function write(Event $event, string $previous, string $chainKey, array &$attemptIds): string
     {
         $api = $event->api;
 
@@ -463,17 +513,18 @@ readonly class LogTablesSink implements BatchSink
         }
 
         if ($chainKey === '') {
-            $this->conn->insert('log_comment_encrypt', [
+            $conn->insert('log_comment_encrypt', [
                 'log_id' => $lastLogId,
                 'encrypt' => 'No',
                 'checksum' => $checksum,
                 'checksum_api' => $checksumGenerateApi,
-                'version' => '4',
+                'version' => '6',
                 'chain' => null,
             ]);
+            $attemptIds[] = $lastLogId;
             if ($api !== null) {
                 $apiLogData['log_id'] = $lastLogId;
-                $this->conn->insert('api_log', $apiLogData);
+                $conn->insert('api_log', $apiLogData);
             }
 
             return $previous;
@@ -503,6 +554,52 @@ readonly class LogTablesSink implements BatchSink
         return $chain;
     }
 
+
+    /**
+     * The first insert is the reconnect. A connection failure has not written
+     * a row, so the same event is written once on the application account.
+     *
+     * @param array<string, mixed> $logData
+     */
+    private function insertLog(array $logData): Connection
+    {
+        try {
+            $this->conn->insert('log', $logData);
+
+            return $this->conn;
+        } catch (DbalException $failure) {
+            if ($this->fallback === null || !$this->isConnectFailure($failure)) {
+                throw $failure;
+            }
+        }
+
+        $fallback = ($this->fallback)();
+        $fallback->insert('log', $logData);
+
+        return $fallback;
+    }
+
+    private function isConnectFailure(DbalException $failure): bool
+    {
+        $codes = ['1044', '1045', '1049', '2002', '2003', '2006', '2013'];
+        $current = $failure;
+        while ($current instanceof \Throwable) {
+            if ($current instanceof \Doctrine\DBAL\Exception\ConnectionException) {
+                return true;
+            }
+            if (in_array((string) $current->getCode(), $codes, true)) {
+                return true;
+            }
+            $previous = $current->getPrevious();
+            if (!$previous instanceof \Throwable) {
+                return false;
+            }
+            $current = $previous;
+        }
+
+        return false;
+    }
+
     /**
      * A payload the database refused. A connection failure is not one of these.
      */
@@ -526,50 +623,5 @@ readonly class LogTablesSink implements BatchSink
             'event' => $event->committedContext(),
             'exception' => $failure,
         ]);
-    }
-
-    /**
-     * The first insert is the reconnect. A connection failure has not written
-     * a row, so the same event is written once on the application account.
-     *
-     * @param array<string, mixed> $logData
-     */
-    private function insertLog(array $logData): Connection
-    {
-        try {
-            $this->conn->insert('log', $logData);
-
-            return $this->conn;
-        } catch (\Doctrine\DBAL\Exception $failure) {
-            if ($this->fallback === null || !$this->isConnectFailure($failure)) {
-                throw $failure;
-            }
-        }
-
-        $fallback = ($this->fallback)();
-        $fallback->insert('log', $logData);
-
-        return $fallback;
-    }
-
-    private function isConnectFailure(\Doctrine\DBAL\Exception $failure): bool
-    {
-        $codes = ['1044', '1045', '1049', '2002', '2003', '2006', '2013'];
-        $current = $failure;
-        while ($current instanceof \Throwable) {
-            if ($current instanceof \Doctrine\DBAL\Exception\ConnectionException) {
-                return true;
-            }
-            if (in_array((string) $current->getCode(), $codes, true)) {
-                return true;
-            }
-            $previous = $current->getPrevious();
-            if (!$previous instanceof \Throwable) {
-                return false;
-            }
-            $current = $previous;
-        }
-
-        return false;
     }
 }

@@ -578,8 +578,34 @@ header('Content-type: text/html; charset=utf-8');
                             $line = $line . ". " . xlt("Patch was also installed, updating version patch indicator");
                         }
 
-                        echo "<p class='text-success'>" . $line . "...</p><br />\n";
+                        $accountStatus = ServiceContainer::getTwig()->render(
+                            'core/audit-account-status.html.twig',
+                            ['message' => \OpenEMR\Common\Logging\Audit\AuditDatabaseAccountApplicator::ensure()],
+                        );
+                        $triggerMessage = \OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::ensure();
+                        $triggerStatus = ServiceContainer::getTwig()->render(
+                            'core/audit-trigger-status.html.twig',
+                            [
+                                'message' => $triggerMessage,
+                                'failed' => !str_starts_with($triggerMessage, 'Audit rows reject'),
+                            ],
+                        );
+                        echo "<p class='text-success'>" . $line . "...</p><br />\n" . $accountStatus . $triggerStatus;
                         $versionService->update($desiredVersion);
+                        try {
+                            $chainedRow = \OpenEMR\Common\Database\QueryUtils::querySingleRow(
+                                "SELECT 1 AS found FROM log_comment_encrypt WHERE version >= 5 AND chain IS NOT NULL AND chain <> '' LIMIT 1",
+                                [],
+                                false,
+                            );
+                            $siteDir = $GLOBALS['OE_SITE_DIR'] ?? '';
+                            \OpenEMR\Common\Logging\Audit\AuditChainKey::provisionOpenLedger(
+                                is_string($siteDir) ? $siteDir : '',
+                                is_array($chainedRow),
+                            );
+                        } catch (\OpenEMR\Common\Database\SqlQueryException) {
+                            // The chain table is not readable. Do not mint a key over an unknown ledger.
+                        }
 
                         $triggerMessage = \OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::ensure();
                         echo \OpenEMR\BC\ServiceContainer::getTwig()->render(

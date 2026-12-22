@@ -50,7 +50,7 @@ if (isset($_POST["mode"]) and  $_POST["mode"] == "disclosure") {
             echo xlt('Not Authorized');
             exit;
         }
-        //update the recorded disclosure in the extended_log table.
+        // update the recorded disclosure in the extended_log table.
         $updated = EventAuditLogger::getInstance()->updateRecordedDisclosure($dates, $event, $recipient_name, $disclosure_desc, $disclosure_id, $pid);
         if (!$updated) {
             $disclosureNotice = xl('That disclosure is not on the open chart.');
@@ -76,7 +76,7 @@ if (isset($_GET['deletelid'])) {
     }
 
     $deletelid = $_GET['deletelid'];
-    //function to delete the recorded disclosures
+    // function to delete the recorded disclosures
     $deleted = EventAuditLogger::getInstance()->deleteDisclosure($deletelid, $pid);
     if ($deleted) {
         header("Location: disclosure_full.php");

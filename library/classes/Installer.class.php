@@ -65,6 +65,8 @@ class Installer implements InstallerInterface
     public string $server;
     public string $site;
     public string $source_site_id;
+
+    public string $unclonedTriggers = '';
     public string $translation_sql;
 
     /**
@@ -462,6 +464,9 @@ class Installer implements InstallerInterface
 
             $sql_results .= $sql_results_temp;
         }
+        if ($this->unclonedTriggers !== '') {
+            $sql_results .= "Triggers not copied: " . $this->unclonedTriggers . "\n";
+        }
 
         return $sql_results;
     }
@@ -817,7 +822,6 @@ $config = ' . $configMarker . '; /////////////
         }
         // @codeCoverageIgnoreEnd
 
-        // The rewrite above is invisible until the cached read is dropped.
         $siteDir = dirname($this->conffile);
         if ($siteDir !== '' && $siteDir !== '.') {
             \OpenEMR\BC\DatabaseConnectionOptions::forget($siteDir);
@@ -1660,61 +1664,6 @@ $config = ' . $configMarker . '; /////////////
     }
 
     /**
-     * Create the audit triggers when the account is allowed to.
-     *
-     * A failure here does not stop installation. The upgrade tries again.
-     *
-     * @return int How many trigger statements failed.
-     */
-    public function installAuditTriggers(): int
-    {
-        $known = [];
-        $failures = 0;
-        foreach (['log', 'log_comment_encrypt', 'log_chain_anchor'] as $table) {
-            $present = $this->auditTableIsPresent($table);
-            if ($present === null) {
-                $failures++;
-                continue;
-            }
-            if ($present) {
-                $known[] = $table;
-            }
-        }
-        $statements = \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggersForKnownTables(
-            \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggerStatements(),
-            $known,
-        );
-        foreach ($statements as $sql) {
-            if ($this->execute_sql($sql) === false) {
-                $failures++;
-            }
-        }
-
-        return $failures;
-    }
-
-    /**
-     * The anchor trigger is created only after its table exists.
-     */
-    private function auditTableIsPresent(string $table): ?bool
-    {
-        if (\Composer\Pcre\Preg::match('/^[A-Za-z0-9_]+$/', $table) !== 1) {
-            return false;
-        }
-        $result = $this->execute_sql(
-            "SELECT TABLE_NAME FROM information_schema.TABLES"
-            . " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . $table . "'",
-        );
-        if (!$result instanceof \mysqli_result) {
-            return null;
-        }
-        $found = $result->num_rows > 0;
-        $result->free();
-
-        return $found;
-    }
-
-    /**
      * A new ledger gets a chain key. A copied ledger that already has
      * links does not, so a missing key is not replaced.
      */
@@ -1745,6 +1694,65 @@ $config = ' . $configMarker . '; /////////////
             return;
         }
         \OpenEMR\Common\Logging\Audit\AuditChainKey::provisionOpenLedger($siteDir, $alreadyChained);
+    }
+
+    /**
+     * Create the audit triggers when the account is allowed to.
+     *
+     * A failure here does not stop installation. The upgrade tries again.
+     *
+     * @return int How many trigger statements failed.
+     */
+    public function installAuditTriggers(): int
+    {
+        $known = [];
+        $failures = 0;
+        foreach (['log', 'log_comment_encrypt', 'log_chain_anchor'] as $table) {
+            $present = $this->auditTableIsPresent($table);
+            if ($present === null) {
+                $failures++;
+                continue;
+            }
+            if ($present) {
+                $known[] = $table;
+            }
+        }
+        $statements = \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggersForKnownTables(
+            \OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::triggerStatements(),
+            $known,
+        );
+        foreach ($statements as $sql) {
+            $plan = \OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::creationPlan($sql);
+            if ($plan === 'skip') {
+                continue;
+            }
+            if ($plan === 'fail' || $this->execute_sql($sql) === false) {
+                $failures++;
+            }
+        }
+
+        return $failures;
+    }
+
+    /**
+     * The anchor trigger is created only after its table exists.
+     */
+    private function auditTableIsPresent(string $table): ?bool
+    {
+        if (\Composer\Pcre\Preg::match('/^[A-Za-z0-9_]+$/', $table) !== 1) {
+            return false;
+        }
+        $result = $this->execute_sql(
+            "SELECT TABLE_NAME FROM information_schema.TABLES"
+            . " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . $table . "'",
+        );
+        if (!$result instanceof \mysqli_result) {
+            return null;
+        }
+        $found = $result->num_rows > 0;
+        $result->free();
+
+        return $found;
     }
 
     /**
@@ -1973,12 +1981,53 @@ $config = ' . $configMarker . '; /////////////
             $this->die("Error $tmp2 running \"$cmd\": $tmp0 " . implode(' ', $tmp1));
         }
 
+        $this->noteUnclonedTriggers($host, $login, $pass, $dbase, $backup_file);
+
         return $backup_file;
     }
 
     /**
      * @return string filename of the source backup database for cloning
      */
+
+    /**
+     * The dump skips triggers so the loader does not have to parse DELIMITER.
+     * Audit triggers are created after the load. Any other trigger is named
+     * here so the operator sees it before the clone is put in service.
+     */
+    private function noteUnclonedTriggers(string $host, string $login, string $pass, string $database, string $backupFile): void
+    {
+        $connection = mysqli_init();
+        if ($connection->real_connect($host, $login, $pass, $database) === false) {
+            return;
+        }
+        $result = $connection->query(
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS"
+            . " WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME NOT LIKE 'audit_log_%'"
+            . " ORDER BY TRIGGER_NAME",
+        );
+        $names = [];
+        if ($result instanceof \mysqli_result) {
+            while ($row = $result->fetch_row()) {
+                $name = $row[0] ?? null;
+                if (is_string($name) && $name !== '') {
+                    $names[] = $name;
+                }
+            }
+            $result->free();
+        }
+        $connection->close();
+        if ($names === []) {
+            return;
+        }
+        $this->unclonedTriggers = implode(', ', $names);
+        $note = "-- These triggers were not copied:\n";
+        foreach ($names as $name) {
+            $note .= "-- " . str_replace(["\n", "\r"], ' ', $name) . "\n";
+        }
+        file_put_contents($backupFile, $note, FILE_APPEND);
+    }
+
     protected function get_backup_filename(): string
     {
         $backup_file = stristr(PHP_OS, 'WIN') ? 'C:/windows/temp/setup_dump.sql' : '/tmp/setup_dump.sql';

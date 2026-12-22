@@ -54,64 +54,60 @@ class EventAuditLogger implements AuditLoggerInterface
         // IMPORTANT: this connection must be separate from the main application
         // connection. See notes in LogTablesSink and BreakglassChecker.
         // A dedicated account that cannot connect must not swallow every row.
+        // The factory call stays in openSeparateAuditConnection(). The
+        // deprecation baseline counts call sites, and a second one fails.
         // A database that is refusing connections must not replace the page.
-        // The factory call stays in openSeparateAuditConnection().
         try {
             $auditConn = self::openSeparateAuditConnection($opts);
+            $auditConn->getNativeConnection();
+        } catch (\Doctrine\DBAL\Exception $failure) {
             if ($opts->user !== $appOpts->user) {
+                ServiceContainer::getLogger()->error('The audit database account could not connect', [
+                    'exception' => $failure,
+                ]);
                 try {
-                    $auditConn->executeQuery('SELECT 1');
-                    $auditConn->close();
-                } catch (\Doctrine\DBAL\Exception $failure) {
-                    ServiceContainer::getLogger()->error('The audit database account could not connect', [
-                        'exception' => $failure::class,
-                    ]);
-                    try {
-                        $auditConn->close();
-                    } catch (\Doctrine\DBAL\Exception $closeFailure) {
-                        ServiceContainer::getLogger()->error('The audit database account could not be closed', [
-                            'exception' => $closeFailure::class,
-                        ]);
-                    }
                     $auditConn = self::openSeparateAuditConnection($appOpts);
-                    $auditConn->close();
+                    $auditConn->getNativeConnection();
+                } catch (\Doctrine\DBAL\Exception $fallbackFailure) {
+                    ServiceContainer::getLogger()->error('The audit database connection could not be opened', [
+                        'exception' => $fallbackFailure,
+                    ]);
+                    $logger = self::loggerWithoutAuditDatabase();
+                    if (!$logger instanceof static) {
+                        throw new \LogicException('The audit logger could not be built');
+                    }
+
+                    return $logger;
                 }
             } else {
-                $auditConn->close();
+                ServiceContainer::getLogger()->error('The audit database connection could not be opened', [
+                    'exception' => $failure,
+                ]);
+                $logger = self::loggerWithoutAuditDatabase();
+                if (!$logger instanceof static) {
+                    throw new \LogicException('The audit logger could not be built');
+                }
+
+                return $logger;
             }
-        } catch (\Doctrine\DBAL\Exception $failure) {
-            ServiceContainer::getLogger()->error('The audit database connection could not be opened', [
-                'exception' => $failure,
-            ]);
-
-            $logger = self::loggerWithoutAuditDatabase();
-            if (!$logger instanceof static) {
-                throw new \LogicException('The audit logger could not be built');
-            }
-
-            return $logger;
-        }
-
-        $fallback = null;
-        if ($opts->user !== $appOpts->user) {
-            $fallback = static fn (): \Doctrine\DBAL\Connection => self::openSeparateAuditConnection($appOpts);
         }
 
         $sinks = [];
-        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site, fallback: $fallback);
+        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site);
 
-        $enableAtna = $bag->getBoolean('enable_atna_audit');
+        $atnaFromEnv = self::envFlag('ATNA_ENABLED');
+        $enableAtna = $bag->getBoolean('enable_atna_audit') || $atnaFromEnv;
         if ($enableAtna) {
             $writer = new Audit\Atna\TcpWriter(
-                host: $bag->getString('atna_audit_host'),
-                port: $bag->getInt('atna_audit_port'),
-                localCert: $bag->getString('atna_audit_localcert'),
-                caCert: $bag->getString('atna_audit_cacert'),
+                host: $atnaFromEnv ? self::envString('ATNA_AUDIT_HOST') : $bag->getString('atna_audit_host'),
+                port: $atnaFromEnv ? self::envInt('ATNA_AUDIT_PORT', 6514) : $bag->getInt('atna_audit_port'),
+                localCert: $atnaFromEnv ? self::envString('ATNA_AUDIT_LOCALCERT') : $bag->getString('atna_audit_localcert'),
+                caCert: $atnaFromEnv ? self::envString('ATNA_AUDIT_CACERT') : $bag->getString('atna_audit_cacert'),
             );
             $atnaSink = new Audit\AtnaSink(
                 clock: ServiceContainer::getClock(),
                 writer: $writer,
-                host: $bag->getString('atna_audit_host'),
+                host: $atnaFromEnv ? self::envString('ATNA_AUDIT_HOST') : $bag->getString('atna_audit_host'),
                 serverName: $_SERVER['SERVER_NAME'] ?? '',
                 serverAddress: $_SERVER['SERVER_ADDR'] ?? '',
             );
@@ -147,10 +143,6 @@ class EventAuditLogger implements AuditLoggerInterface
         );
     }
 
-    private SelectRequestSummary $pendingSelects;
-
-    private bool $queryFlushArmed = false;
-
     /**
      * The audit row is written on its own connection, so rolling back the
      * application transaction does not remove it.
@@ -159,6 +151,13 @@ class EventAuditLogger implements AuditLoggerInterface
     {
         return DatabaseConnectionFactory::createDbal($opts, false);
     }
+
+    private SelectRequestSummary $pendingSelects;
+
+    private bool $queryFlushArmed = false;
+
+    private bool $writingSummary = false;
+
 
     public function __construct(
         private readonly Audit\SinkInterface $sink,
@@ -317,10 +316,6 @@ class EventAuditLogger implements AuditLoggerInterface
     ];
 
     /**
-     * @param $event
-     * @param $user
-     * @param $groupname
-     * @param $success
      * @param string $comments
      * @param ?int $patient_id
      * @param string $log_from
@@ -460,7 +455,7 @@ class EventAuditLogger implements AuditLoggerInterface
             $user = $params['user'];
         }
 
-        //VicarePlus :: For Generating log with patient id.
+        // VicarePlus :: For Generating log with patient id.
         $patient = "";
         if (isset($params['patient']) && $params['patient'] != "") {
             $patient = $params['patient'];
@@ -502,15 +497,15 @@ class EventAuditLogger implements AuditLoggerInterface
             }
 
             if ($sortby == "groupname") {
-                $sortby = ""; //VicarePlus :: since there is no groupname in extended_log
+                $sortby = ""; // VicarePlus :: since there is no groupname in extended_log
             }
 
             if ($sortby == "success") {
-                $sortby = "";   //VicarePlus :: since there is no success field in extended_log
+                $sortby = "";   // VicarePlus :: since there is no success field in extended_log
             }
 
             if ($sortby == "category") {
-                $sortby = "";  //VicarePlus :: since there is no category field in extended_log
+                $sortby = "";  // VicarePlus :: since there is no category field in extended_log
             }
 
             $sqlBindArray = [];
@@ -520,17 +515,17 @@ class EventAuditLogger implements AuditLoggerInterface
 
             if ($user != "") {
                 $sql .= " AND user LIKE ?";
-                array_push($sqlBindArray, $user);
+                $sqlBindArray[] = $user;
             }
 
             if ($patient != "") {
                 $sql .= " AND patient_id LIKE ?";
-                array_push($sqlBindArray, $patient);
+                $sqlBindArray[] = $patient;
             }
 
             if ($levent != "") {
                 $sql .= " AND event LIKE ?";
-                array_push($sqlBindArray, $levent . "%");
+                $sqlBindArray[] = $levent . "%";
             }
 
             if ($sortby != "") {
@@ -550,22 +545,22 @@ class EventAuditLogger implements AuditLoggerInterface
 
             if ($user != "") {
                 $sql .= " AND l.`user` LIKE ?";
-                array_push($sqlBindArray, $user);
+                $sqlBindArray[] = $user;
             }
 
             if ($patient != "") {
                 $sql .= " AND l.`patient_id` LIKE ?";
-                array_push($sqlBindArray, $patient);
+                $sqlBindArray[] = $patient;
             }
 
             if ($levent != "") {
                 $sql .= " AND l.`event` LIKE ?";
-                array_push($sqlBindArray, $levent . "%");
+                $sqlBindArray[] = $levent . "%";
             }
 
             if ($tevent != "") {
                 $sql .= " AND l.`event` LIKE ?";
-                array_push($sqlBindArray, "%" . $tevent);
+                $sqlBindArray[] = "%" . $tevent;
             }
 
             if ($apiClientId != "") {
@@ -574,7 +569,7 @@ class EventAuditLogger implements AuditLoggerInterface
                 // the api_log LEFT JOIN into a match requirement, restricting
                 // results to API events from this client.
                 $sql .= " AND al.`client_id` = ?";
-                array_push($sqlBindArray, $apiClientId);
+                $sqlBindArray[] = $apiClientId;
             }
 
             if ($sortby != "") {
@@ -595,8 +590,6 @@ class EventAuditLogger implements AuditLoggerInterface
      * successfully completed.  Determine the event type based on
      * the tables present in the SQL query.
      *
-     * @param $statement
-     * @param $outcome
      * @param ?array $binds
      */
     public function auditSQLEvent($statement, $outcome, $binds = null): void
@@ -652,7 +645,7 @@ class EventAuditLogger implements AuditLoggerInterface
 
         if (is_array($binds) && $binds !== []) {
             // Include the bound variable elements in the logging
-            $quoted = array_map(fn ($v): string => "'" . (string) $v . "'", $binds);
+            $quoted = array_map(self::quoteBind(...), $binds);
             $comments .= " (" . implode(",", $quoted) . ")";
         }
 
@@ -664,7 +657,6 @@ class EventAuditLogger implements AuditLoggerInterface
         /* When searching for table names, truncate the SQL statement,
          * removing any WHERE, SET, or VALUE clauses.
          */
-        $scanSql = $classified;
         $truncated_sql = str_replace("\n", " ", $classified);
         if ($querytype == "select") {
             $startwhere = stripos($truncated_sql, " where ");
@@ -690,9 +682,16 @@ class EventAuditLogger implements AuditLoggerInterface
         }
 
         $writeTarget = $querytype === 'select' ? '' : self::mutationTarget($classified);
+        // The substring search above flattens newlines. The table scan
+        // keeps them, so a line comment ends before the next JOIN.
+        $cteSources = self::cteSources($statement);
         $primaryTable = $writeTarget !== ''
             ? $writeTarget
-            : self::outerFromTable($scanSql);
+            : self::outerFromTable($classified);
+        $resolvedPrimary = self::cteTables($primaryTable, $cteSources);
+        if ($resolvedPrimary !== [] && $resolvedPrimary !== [strtolower($primaryTable)]) {
+            $primaryTable = $resolvedPrimary[0];
+        }
         // The table after FROM is the read. A joined users row must not
         // replace an unknown form table, and a known table named there
         // wins over a table that only appears later in the statement.
@@ -703,7 +702,7 @@ class EventAuditLogger implements AuditLoggerInterface
             $matchedTable = $primaryTable;
             $eventCategory = self::LOG_TABLES[$primaryTable];
             if ($querytype === 'select' && $eventCategory === EventCategory::SecurityAdministration) {
-                $joined = $this->joinedClinicalTable($scanSql) ?? self::clinicalTableInAnyBranch($statement);
+                $joined = $this->joinedClinicalTable($classified) ?? self::clinicalTableInAnyBranch($statement);
                 if ($joined !== null) {
                     $matchedTable = $joined;
                     $eventCategory = self::LOG_TABLES[$joined] ?? EventCategory::PatientRecord;
@@ -724,24 +723,13 @@ class EventAuditLogger implements AuditLoggerInterface
                 }
             }
             // A form table counts only when the statement names no known table.
-            $formTable = null;
             if ($matchedTable === '' && Preg::match('/\b(form_[a-z0-9_]+)/i', $truncated_sql, $formMatch) === 1) {
-                $captured = $formMatch[1] ?? null;
-                $formTable = is_string($captured) ? $captured : null;
-            }
-            if (is_string($formTable)) {
+                $formTable = $formMatch[1] ?? null;
+                if (!is_string($formTable)) {
+                    $formTable = '';
+                }
                 $matchedTable = strtolower($formTable);
                 $eventCategory = EventCategory::PatientRecord;
-                $category = $this->eventCategoryFinder($comments, $eventCategory->value, $matchedTable);
-            }
-        }
-
-        // A WITH name is not a table. The body of that expression still is.
-        if ($querytype === 'select' && $matchedTable === '') {
-            $nested = self::clinicalTableInAnyBranch($statement);
-            if (is_string($nested) && $nested !== '') {
-                $matchedTable = $nested;
-                $eventCategory = self::LOG_TABLES[$nested] ?? EventCategory::PatientRecord;
                 $category = $this->eventCategoryFinder($comments, $eventCategory->value, $matchedTable);
             }
         }
@@ -788,9 +776,11 @@ class EventAuditLogger implements AuditLoggerInterface
                 $user,
                 $groupName,
             );
-            foreach (self::outerReadTables($scanSql, true) as $readTable) {
-                if ($readTable !== $matchedTable) {
-                    $this->pendingSelects->addReadTable($readTable);
+            foreach (self::outerReadTables($classified, true) as $readTable) {
+                foreach (self::cteTables($readTable, $cteSources) as $realTable) {
+                    if ($realTable !== $matchedTable) {
+                        $this->pendingSelects->addReadTable($realTable);
+                    }
                 }
             }
             $this->armQueryFlush();
@@ -816,17 +806,15 @@ class EventAuditLogger implements AuditLoggerInterface
      * security table.
      */
     /**
-     * The table a write changes. A joined UPDATE uses the tables named
-     * by the SET assignments. An insert, replace, or delete uses the
-     * first table.
+     * The table a write changes. A joined UPDATE uses the table its
+     * SET clause assigns, so the first joined table is not the target.
      */
     private static function mutationTarget(string $sql): string
     {
-        $flat = ltrim($sql);
-        $assigned = self::assignedUpdateTables($flat);
-        if ($assigned !== []) {
+        $sql = ltrim($sql);
+        if (Preg::match('/^update\b/i', $sql) === 1) {
             $security = '';
-            foreach ($assigned as $table) {
+            foreach (self::assignedUpdateTables($sql) as $table) {
                 $category = self::LOG_TABLES[$table] ?? null;
                 if ($category !== EventCategory::SecurityAdministration) {
                     return $table;
@@ -838,97 +826,514 @@ class EventAuditLogger implements AuditLoggerInterface
             if ($security !== '') {
                 return $security;
             }
-
-            return $assigned[0];
+        }
+        if (Preg::match(
+            '/^(?:update|insert|replace|delete)(?:\s+(?:low_priority|delayed|ignore|quick))*\s+(?:into\s+|from\s+)?(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?/i',
+            ltrim($sql),
+            $match,
+        ) !== 1) {
+            return '';
+        }
+        $target = $match[1] ?? null;
+        if (!is_string($target)) {
+            return '';
         }
 
-        return self::firstWriteTable($flat);
+        return strtolower($target);
     }
 
+
     /**
-     * Tables named by SET assignments on an UPDATE. An unqualified
-     * assignment keeps the first table. A clinical assignment wins over
-     * users when both are written.
+     * Tables named by a joined UPDATE's assignments, in SET order.
+     * An unqualified column belongs to the first table.
      *
      * @return list<string>
      */
     private static function assignedUpdateTables(string $sql): array
     {
-        if (Preg::match('/^update\b/i', $sql) !== 1) {
+        $setAt = self::keywordIndex($sql, 'set');
+        if ($setAt === null) {
             return [];
         }
-        $setAt = stripos($sql, ' set ');
-        if ($setAt === false) {
+        $aliases = self::updateAliases(substr($sql, 0, $setAt));
+        $first = $aliases[''] ?? '';
+        if ($first === '') {
             return [];
         }
-        $head = substr($sql, 0, $setAt);
-        $assignments = substr($sql, $setAt + 5);
-        $whereAt = stripos($assignments, ' where ');
-        if ($whereAt !== false) {
-            $assignments = substr($assignments, 0, $whereAt);
+        $body = substr($sql, $setAt + 3);
+        $whereAt = self::keywordIndex($body, 'where');
+        if ($whereAt !== null) {
+            $body = substr($body, 0, $whereAt);
         }
-        $aliases = self::updateAliases($head);
-        if (Preg::matchAll(
-            '/(?:^|,)\s*(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?\s*\.\s*`?[A-Za-z0-9_]+`?\s*=/i',
-            $assignments,
-            $matches,
-        ) < 1) {
-            return [];
-        }
+
         $tables = [];
-        foreach ($matches[1] as $name) {
-            $key = strtolower($name);
-            $tables[] = $aliases[$key] ?? $key;
+        $length = strlen($body);
+        $i = 0;
+        while ($i < $length) {
+            $skipped = self::skipSqlNoise($body, $i);
+            if ($skipped !== $i) {
+                $i = $skipped;
+                continue;
+            }
+            $ident = self::readIdent($body, $i);
+            if ($ident === null) {
+                $i++;
+                continue;
+            }
+            [$name, $i] = $ident;
+            $j = $i;
+            while ($j < $length && ctype_space($body[$j])) {
+                $j++;
+            }
+            if ($j < $length && $body[$j] === '.') {
+                $j++;
+                while ($j < $length && ctype_space($body[$j])) {
+                    $j++;
+                }
+                $column = self::readIdent($body, $j);
+                if ($column === null) {
+                    $i = $j;
+                    continue;
+                }
+                $i = $column[1];
+                $key = strtolower($name);
+                $tables[] = $aliases[$key] ?? $key;
+            } else {
+                $tables[] = $first;
+            }
+            $i = self::skipAssignmentValue($body, $i);
         }
 
         return $tables;
     }
 
     /**
+     * Alias map for an UPDATE header. The empty key is the first table.
+     *
      * @return array<string, string>
      */
-    private static function updateAliases(string $head): array
+    private static function updateAliases(string $header): array
     {
+        $words = self::wordsAtDepthZero($header);
         $aliases = [];
-        if (Preg::matchAll(
-            '/(?:\bupdate\b|\bjoin\b)\s+(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?(?:\s+(?:as\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?)?/i',
-            $head,
-            $matches,
-        ) < 1) {
-            return $aliases;
-        }
-        $stop = ['on', 'join', 'set', 'left', 'right', 'inner', 'outer', 'cross', 'straight_join', 'where', 'natural'];
-        foreach ($matches[1] as $index => $tableName) {
-            $table = strtolower($tableName);
-            $aliases[$table] = $table;
-            $aliasName = $matches[2][$index] ?? null;
-            if (!is_string($aliasName)) {
+        $first = '';
+        $expectTable = false;
+        $count = count($words);
+        $i = 0;
+        $joinWords = ['join', 'inner', 'left', 'right', 'cross', 'outer', 'straight_join'];
+        $modifiers = ['low_priority', 'delayed', 'ignore', 'quick'];
+        $stop = ['set', 'where', 'on', 'using'];
+        while ($i < $count) {
+            $word = $words[$i];
+            if ($word === 'update' || in_array($word, $joinWords, true)) {
+                $expectTable = true;
+                $i++;
                 continue;
             }
-            $alias = strtolower($aliasName);
-            if (!in_array($alias, $stop, true)) {
-                $aliases[$alias] = $table;
+            if (in_array($word, $modifiers, true)) {
+                $i++;
+                continue;
+            }
+            if ($word === '.' || !$expectTable || in_array($word, $stop, true)) {
+                $i++;
+                continue;
+            }
+            $table = $word;
+            $i++;
+            if ($i < $count && $words[$i] === '.') {
+                $i++;
+                if ($i < $count) {
+                    $table = $words[$i];
+                    $i++;
+                }
+            }
+            if ($first === '') {
+                $first = $table;
+                $aliases[''] = $table;
+            }
+            $aliases[$table] = $table;
+            $expectTable = false;
+            if ($i < $count && $words[$i] === 'as') {
+                $i++;
+            }
+            if (
+                $i < $count
+                && $words[$i] !== '.'
+                && !in_array($words[$i], array_merge($stop, $joinWords), true)
+            ) {
+                $aliases[$words[$i]] = $table;
+                $i++;
             }
         }
 
         return $aliases;
     }
 
-    private static function firstWriteTable(string $sql): string
+    /**
+     * Words and dots outside parentheses, strings, and comments.
+     *
+     * @return list<string>
+     */
+    private static function wordsAtDepthZero(string $sql): array
     {
-        if (Preg::match(
-            '/^(?:update|insert|replace|delete|alter)(?:\s+(?:low_priority|delayed|ignore|quick|table))*\s+(?:into\s+|from\s+)?(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?/i',
-            ltrim($sql),
-            $match,
-        ) !== 1) {
-            return '';
-        }
-        $table = $match[1] ?? null;
-        if (!is_string($table)) {
-            return '';
+        $words = [];
+        $length = strlen($sql);
+        $i = 0;
+        $depth = 0;
+        while ($i < $length) {
+            $skipped = self::skipSqlNoise($sql, $i);
+            if ($skipped !== $i) {
+                $i = $skipped;
+                continue;
+            }
+            $ch = $sql[$i];
+            if ($ch === '(') {
+                $depth++;
+                $i++;
+                continue;
+            }
+            if ($ch === ')') {
+                if ($depth > 0) {
+                    $depth--;
+                }
+                $i++;
+                continue;
+            }
+            if ($ch === '.') {
+                if ($depth === 0) {
+                    $words[] = '.';
+                }
+                $i++;
+                continue;
+            }
+            $ident = self::readIdent($sql, $i);
+            if ($ident === null) {
+                $i++;
+                continue;
+            }
+            if ($depth === 0) {
+                $words[] = strtolower($ident[0]);
+            }
+            $i = $ident[1];
         }
 
-        return strtolower($table);
+        return $words;
+    }
+
+    /**
+     * Index of a whole word at parenthesis depth zero.
+     */
+    private static function keywordIndex(string $sql, string $keyword): ?int
+    {
+        $length = strlen($sql);
+        $i = 0;
+        $depth = 0;
+        while ($i < $length) {
+            $skipped = self::skipSqlNoise($sql, $i);
+            if ($skipped !== $i) {
+                $i = $skipped;
+                continue;
+            }
+            $ch = $sql[$i];
+            if ($ch === '(') {
+                $depth++;
+                $i++;
+                continue;
+            }
+            if ($ch === ')') {
+                if ($depth > 0) {
+                    $depth--;
+                }
+                $i++;
+                continue;
+            }
+            $ident = self::readIdent($sql, $i);
+            if ($ident === null) {
+                $i++;
+                continue;
+            }
+            if ($depth === 0 && strtolower($ident[0]) === $keyword) {
+                return $i;
+            }
+            $i = $ident[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * Move past a quoted string, a backtick name, or a comment.
+     * The index is unchanged when none of those starts here.
+     */
+    private static function skipSqlNoise(string $sql, int $i): int
+    {
+        $length = strlen($sql);
+        if ($i >= $length) {
+            return $i;
+        }
+        $ch = $sql[$i];
+        if ($ch === "'" || $ch === '"') {
+            $i++;
+            while ($i < $length) {
+                $inner = $sql[$i];
+                if ($inner === '\\' && ($i + 1) < $length) {
+                    $i += 2;
+                    continue;
+                }
+                $i++;
+                if ($inner === $ch) {
+                    break;
+                }
+            }
+            return $i;
+        }
+        if ($ch === '`') {
+            $end = strpos($sql, '`', $i + 1);
+            return $end === false ? $length : $end + 1;
+        }
+        if ($ch === '/' && ($i + 1) < $length && $sql[$i + 1] === '*') {
+            $end = strpos($sql, '*/', $i + 2);
+            return $end === false ? $length : $end + 2;
+        }
+        if (
+            $ch === '#'
+            || ($ch === '-' && ($i + 1) < $length && $sql[$i + 1] === '-'
+                && (($i + 2) >= $length || ctype_space($sql[$i + 2])))
+        ) {
+            $end = strpos($sql, "\n", $i);
+            return $end === false ? $length : $end + 1;
+        }
+
+        return $i;
+    }
+
+    /**
+     * An identifier at this index, and the index after it.
+     *
+     * @return array{0: string, 1: int}|null
+     */
+    private static function readIdent(string $sql, int $i): ?array
+    {
+        $length = strlen($sql);
+        if ($i >= $length) {
+            return null;
+        }
+        if ($sql[$i] === '`') {
+            $end = strpos($sql, '`', $i + 1);
+            if ($end === false) {
+                return [substr($sql, $i + 1), $length];
+            }
+            return [substr($sql, $i + 1, $end - $i - 1), $end + 1];
+        }
+        if (!(ctype_alpha($sql[$i]) || $sql[$i] === '_')) {
+            return null;
+        }
+        $start = $i;
+        $i++;
+        while ($i < $length && (ctype_alnum($sql[$i]) || $sql[$i] === '_')) {
+            $i++;
+        }
+
+        return [substr($sql, $start, $i - $start), $i];
+    }
+
+    /**
+     * The index of the next assignment, after this assignment's value.
+     */
+    private static function skipAssignmentValue(string $sql, int $i): int
+    {
+        $length = strlen($sql);
+        $depth = 0;
+        while ($i < $length) {
+            $skipped = self::skipSqlNoise($sql, $i);
+            if ($skipped !== $i) {
+                $i = $skipped;
+                continue;
+            }
+            $ch = $sql[$i];
+            if ($ch === '(') {
+                $depth++;
+                $i++;
+                continue;
+            }
+            if ($ch === ')') {
+                if ($depth > 0) {
+                    $depth--;
+                }
+                $i++;
+                continue;
+            }
+            if ($ch === ',' && $depth === 0) {
+                return $i + 1;
+            }
+            $i++;
+        }
+
+        return $i;
+    }
+
+    /**
+     * The same logger, writing through a different sink. The copy keeps this
+     * request's session and settings and starts its own select summary.
+     */
+    public function withSink(Audit\SinkInterface $sink): self
+    {
+        return new self(
+            sink: $sink,
+            session: $this->session,
+            config: $this->config,
+            breakglassChecker: $this->breakglassChecker,
+            clock: $this->clock,
+            failureLogger: $this->failureLogger,
+        );
+    }
+
+    private static function envFlag(string $name): bool
+    {
+        $value = getenv($name);
+        if (!is_string($value)) {
+            return false;
+        }
+        return in_array(strtolower($value), ['1', 'true', 'yes', 'on'], true);
+    }
+
+    private static function envString(string $name): string
+    {
+        $value = getenv($name);
+        return is_string($value) ? $value : '';
+    }
+
+    private static function envInt(string $name, int $default): int
+    {
+        $value = getenv($name);
+        if (!is_string($value) || !ctype_digit($value)) {
+            return $default;
+        }
+        return (int) $value;
+    }
+
+    /**
+     * Depth-zero common-table names and the tables each body reads.
+     *
+     * @return array<string, list<string>>
+     */
+    private static function cteSources(string $sql): array
+    {
+        $i = self::skipSpace($sql, 0);
+        $intro = self::readIdent($sql, $i);
+        if ($intro === null || strtolower($intro[0]) !== 'with') {
+            return [];
+        }
+        $i = self::skipSpace($sql, $intro[1]);
+        $recursive = self::readIdent($sql, $i);
+        if ($recursive !== null && strtolower($recursive[0]) === 'recursive') {
+            $i = self::skipSpace($sql, $recursive[1]);
+        }
+        $sources = [];
+        $length = strlen($sql);
+        while ($i < $length) {
+            $name = self::readIdent($sql, $i);
+            if ($name === null) {
+                break;
+            }
+            $lower = strtolower($name[0]);
+            if (in_array($lower, ['select', 'update', 'insert', 'delete', 'replace', 'alter'], true)) {
+                break;
+            }
+            $i = self::skipSpace($sql, $name[1]);
+            if ($i < $length && $sql[$i] === '(') {
+                $i = self::skipSpace($sql, self::balancedEnd($sql, $i));
+            }
+            $as = self::readIdent($sql, $i);
+            if ($as === null || strtolower($as[0]) !== 'as') {
+                break;
+            }
+            $i = self::skipSpace($sql, $as[1]);
+            if ($i >= $length || $sql[$i] !== '(') {
+                break;
+            }
+            $bodyEnd = self::balancedEnd($sql, $i);
+            $body = substr($sql, $i + 1, max(0, $bodyEnd - $i - 2));
+            $sources[$lower] = self::outerReadTables($body, true);
+            $i = self::skipSpace($sql, $bodyEnd);
+            if ($i < $length && $sql[$i] === ',') {
+                $i = self::skipSpace($sql, $i + 1);
+                continue;
+            }
+            break;
+        }
+
+        return $sources;
+    }
+
+    /**
+     * @param array<string, list<string>> $sources
+     * @param array<string, true> $seen
+     * @return list<string>
+     */
+    private static function cteTables(string $name, array $sources, array $seen = []): array
+    {
+        $key = strtolower($name);
+        if ($key === '' || !array_key_exists($key, $sources)) {
+            return $key === '' ? [] : [$key];
+        }
+        if (isset($seen[$key])) {
+            return [];
+        }
+        $seen[$key] = true;
+        $tables = [];
+        foreach ($sources[$key] as $source) {
+            foreach (self::cteTables($source, $sources, $seen) as $table) {
+                if (!in_array($table, $tables, true)) {
+                    $tables[] = $table;
+                }
+            }
+        }
+
+        return $tables;
+    }
+
+    private static function skipSpace(string $sql, int $i): int
+    {
+        $length = strlen($sql);
+        while ($i < $length) {
+            $skipped = self::skipSqlNoise($sql, $i);
+            if ($skipped !== $i) {
+                $i = $skipped;
+                continue;
+            }
+            if (!ctype_space($sql[$i])) {
+                break;
+            }
+            $i++;
+        }
+
+        return $i;
+    }
+
+    private static function balancedEnd(string $sql, int $open): int
+    {
+        $length = strlen($sql);
+        $depth = 0;
+        $i = $open;
+        while ($i < $length) {
+            $skipped = self::skipSqlNoise($sql, $i);
+            if ($skipped !== $i) {
+                $i = $skipped;
+                continue;
+            }
+            if ($sql[$i] === '(') {
+                $depth++;
+            } elseif ($sql[$i] === ')') {
+                $depth--;
+                if ($depth === 0) {
+                    return $i + 1;
+                }
+            }
+            $i++;
+        }
+
+        return $length;
     }
 
     /**
@@ -1239,11 +1644,12 @@ class EventAuditLogger implements AuditLoggerInterface
      */
     public function flushPendingQuerySummary(): void
     {
-        if ($this->pendingSelects->isEmpty()) {
+        if ($this->writingSummary || $this->pendingSelects->isEmpty()) {
             return;
         }
 
-        $summary = $this->pendingSelects->consume(AuditRequestLabel::fromServer()->label);
+        $summary = $this->pendingSelects->snapshot(AuditRequestLabel::fromServer()->label);
+        $this->writingSummary = true;
         try {
             $this->recordLogItem(
                 $summary->success,
@@ -1254,6 +1660,7 @@ class EventAuditLogger implements AuditLoggerInterface
                 $summary->patientId,
                 $summary->category,
             );
+            $this->pendingSelects->discard();
         } catch (DbalException $exception) {
             $this->failureLogger?->error('The query summary could not be written', [
                 'event' => $summary->event,
@@ -1263,6 +1670,8 @@ class EventAuditLogger implements AuditLoggerInterface
                 'patientId' => $summary->patientId,
                 'exception' => $exception,
             ]);
+        } finally {
+            $this->writingSummary = false;
         }
     }
 
@@ -1337,8 +1746,6 @@ class EventAuditLogger implements AuditLoggerInterface
     /**
      * May-29-2014: Ensoftek: For Auditable events and tamper-resistance (MU2)
      * Insert Audit Logging Status into the LOG table.
-     *
-     * @param $enable
      */
     public function auditSQLAuditTamper($setting, $enable)
     {
@@ -1479,7 +1886,6 @@ class EventAuditLogger implements AuditLoggerInterface
 
         $this->sink->record($auditEvent);
         $this->armQueryFlush();
-        $this->flushSink();
     }
 
     /**
@@ -1524,9 +1930,6 @@ class EventAuditLogger implements AuditLoggerInterface
     /**
      * Function used to determine category of the event
      *
-     * @param  $sql
-     * @param  $event
-     * @param  $table
      * @return string
      */
     protected function eventCategoryFinder($sql, $event, $table)
@@ -1534,11 +1937,11 @@ class EventAuditLogger implements AuditLoggerInterface
         if ($event == 'delete') {
             if (str_starts_with((string) $sql, "lists:")) {
                 $fieldValues    = explode("'", (string) $sql);
-                if (in_array('medical_problem', $fieldValues) === true) {
+                if (in_array('medical_problem', $fieldValues)) {
                     return 'Problem List';
-                } elseif (in_array('medication', $fieldValues) === true) {
+                } elseif (in_array('medication', $fieldValues)) {
                     return 'Medication';
-                } elseif (in_array('allergy', $fieldValues) === true) {
+                } elseif (in_array('allergy', $fieldValues)) {
                     return 'Allergy';
                 }
             }
@@ -1547,11 +1950,11 @@ class EventAuditLogger implements AuditLoggerInterface
         if ($table == 'lists' || $table == 'lists_touch') {
             $trimSQL        = stristr((string) $sql, (string) $table);
             $fieldValues    = explode("'", $trimSQL);
-            if (in_array('medical_problem', $fieldValues) === true) {
+            if (in_array('medical_problem', $fieldValues)) {
                 return 'Problem List';
-            } elseif (in_array('medication', $fieldValues) === true) {
+            } elseif (in_array('medication', $fieldValues)) {
                 return 'Medication';
-            } elseif (in_array('allergy', $fieldValues) === true) {
+            } elseif (in_array('allergy', $fieldValues)) {
                 return 'Allergy';
             }
         } elseif ($table == 'immunizations') {
@@ -1577,9 +1980,9 @@ class EventAuditLogger implements AuditLoggerInterface
             $fieldValues    = explode("'", $trimSQL);
             if (in_array("LBTref", $fieldValues)) {
                 return "Referral";
-            } else {
-                return $event;
             }
+
+            return $event;
         } elseif ($table == 'amendments' || $table == 'amendments_history') {
             return "Amendments";
         } elseif ($table == 'openemr_postcalendar_events') {
@@ -1593,5 +1996,16 @@ class EventAuditLogger implements AuditLoggerInterface
         }
 
         return $event;
+    }
+
+    /**
+     * Quote a bound value for the audit comment. A value with no string form shows its type.
+     */
+    private static function quoteBind(mixed $value): string
+    {
+        $bindText = is_scalar($value) || $value === null || $value instanceof \Stringable
+            ? (string) $value
+            : get_debug_type($value);
+        return "'" . $bindText . "'";
     }
 }

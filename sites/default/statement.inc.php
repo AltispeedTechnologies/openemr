@@ -1069,7 +1069,7 @@ function create_statement($stmt, bool $forPortal = false): string
             $description = str_replace("Procedure", xl('Office Visit') . ":", $description);
         }
 
-        //92002-14 are Eye Office Visit Codes
+        // 92002-14 are Eye Office Visit Codes
 
         $dos = $line['dos'];
         ksort($line['detail']);

@@ -26,7 +26,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * @phpstan-import-type ApiData from Event
  */
-class LogTablesSinkTest extends TestCase
+final class LogTablesSinkTest extends TestCase
 {
     private const string CHAIN_KEY = 'audit-chain-test-key';
 
@@ -560,7 +560,7 @@ class LogTablesSinkTest extends TestCase
         $sink->flush();
 
         self::assertIsArray($stored);
-        self::assertSame('4', $stored['version']);
+        self::assertSame('6', $stored['version']);
         self::assertNull($stored['chain']);
         foreach ($statements as $sql) {
             self::assertStringNotContainsString('INSERT INTO log_chain_anchor', $sql);
@@ -745,7 +745,7 @@ class LogTablesSinkTest extends TestCase
         $sink->flush();
 
         self::assertIsArray($stored);
-        self::assertSame('4', $stored['version']);
+        self::assertSame('6', $stored['version']);
         self::assertNull($stored['chain']);
         self::assertContains('SET SESSION innodb_lock_wait_timeout = 1', $statements);
         foreach ($statements as $sql) {
@@ -790,7 +790,7 @@ class LogTablesSinkTest extends TestCase
         $sink->flush();
 
         self::assertIsArray($stored);
-        self::assertSame('4', $stored['version']);
+        self::assertSame('6', $stored['version']);
         self::assertNull($stored['chain']);
     }
 
@@ -869,6 +869,39 @@ class LogTablesSinkTest extends TestCase
 
         $sink = new LogTablesSink(conn: $this->connection, chainKey: self::CHAIN_KEY, logger: $logger);
         $sink->record($this->createEvent(committedWrite: true));
+        $sink->flush();
+    }
+
+    public function testARefusedLogInsertIsWrittenOnTheApplicationConnection(): void
+    {
+        $driver = new class extends \Exception implements \Doctrine\DBAL\Driver\Exception {
+            public function __construct()
+            {
+                parent::__construct('refused', 1045);
+            }
+
+            public function getSQLState(): ?string
+            {
+                return '28000';
+            }
+        };
+        $refused = new \Doctrine\DBAL\Exception\ConnectionException($driver, null);
+
+        $this->connection->expects($this->once())
+            ->method('insert')
+            ->willThrowException($refused);
+
+        $fallback = $this->createMock(Connection::class);
+        $fallback->expects($this->exactly(2))
+            ->method('insert')
+            ->willReturn(1);
+        $fallback->method('lastInsertId')->willReturn('7');
+
+        $sink = new LogTablesSink(
+            conn: $this->connection,
+            fallback: static fn (): Connection => $fallback,
+        );
+        $sink->record($this->createEvent());
         $sink->flush();
     }
 }

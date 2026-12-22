@@ -212,7 +212,7 @@ function pic_array($pid, $picture_directory): array
         "where categories.name like ? and documents.foreign_id = ? and documents.deleted = 0";
     $query = sqlStatement($sql_query, [$picture_directory, $pid]);
     while ($results = sqlFetchArray($query)) {
-        array_push($pics, $results['id']);
+        $pics[] = $results['id'];
     }
 
     return ($pics);
