@@ -193,7 +193,10 @@ $aclRepairPending = $aclMerger->pending('Clinicians', 'write') !== [];
 if (!$isCli && !$pendingUpgrades->any() && !$aclRepairPending) {
     (new Response(ServiceContainer::getTwig()->render(
         'core/upgrade-not-needed.html.twig',
-        ['siteId' => $session->get('site_id')],
+        [
+            'siteId' => $session->get('site_id'),
+            'auditStatus' => \OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::ensure(),
+        ],
     )))->send();
     return;
 }
@@ -643,8 +646,34 @@ header('Content-type: text/html; charset=utf-8');
                             ? 'Updating version indicators. ' . xlt('Patch was also installed, updating version patch indicator')
                             : 'Updating version indicators';
 
-                        echo "<p class='text-success'>" . $line . "...</p><br />\n";
+                        $triggerMessage = \OpenEMR\Common\Logging\Audit\AuditLogPrivilegeApplicator::ensure();
+                        $triggerStatus = ServiceContainer::getTwig()->render(
+                            'core/audit-trigger-status.html.twig',
+                            [
+                                'message' => $triggerMessage,
+                                'failed' => !str_starts_with($triggerMessage, 'Audit rows reject'),
+                            ],
+                        );
+                        $accountStatus = ServiceContainer::getTwig()->render(
+                            'core/audit-account-status.html.twig',
+                            ['message' => \OpenEMR\Common\Logging\Audit\AuditDatabaseAccountApplicator::ensure()],
+                        );
+                        echo "<p class='text-success'>" . $line . "...</p><br />\n" . $triggerStatus . $accountStatus;
                         $versionService->update($desiredVersion);
+                        try {
+                            $chainedRow = \OpenEMR\Common\Database\QueryUtils::querySingleRow(
+                                "SELECT 1 AS found FROM log_comment_encrypt WHERE version >= 5 AND chain IS NOT NULL AND chain <> '' LIMIT 1",
+                                [],
+                                false,
+                            );
+                            $siteDir = $GLOBALS['OE_SITE_DIR'] ?? '';
+                            \OpenEMR\Common\Logging\Audit\AuditChainKey::provisionOpenLedger(
+                                is_string($siteDir) ? $siteDir : '',
+                                is_array($chainedRow),
+                            );
+                        } catch (\OpenEMR\Common\Database\SqlQueryException) {
+                            // The chain table is not readable. Do not mint a key over an unknown ledger.
+                        }
 
                         $outcome = $aclStillBehind
                             ? '<p class="text-danger">' . xlt('The database upgrade finished, but the access controls are still behind. Fix the errors shown above, then run the upgrade again.') . '</p>'

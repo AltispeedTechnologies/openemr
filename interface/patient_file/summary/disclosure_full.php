@@ -31,11 +31,12 @@ if (!AclMain::aclCheckCore('patients', 'disclosure')) {
 }
 $authWrite = AclMain::aclCheckCore('patients', 'disclosure', '', 'write');
 $authAddonly = AclMain::aclCheckCore('patients', 'disclosure', '', 'addonly');
+$disclosureNotice = '';
 
-// retrieve the user name
+//retrieve the user name
 $res = sqlQuery("select username from users where username=?", [$session->get("authUser")]);
 $uname = $res["username"];
-// if the mode variable is set to disclosure, retrieve the values from 'disclosure_form ' in record_disclosure.php to store it in database.
+//if the mode variable is set to disclosure, retrieve the values from 'disclosure_form ' in record_disclosure.php to store it in database.
 if (isset($_POST["mode"]) and  $_POST["mode"] == "disclosure") {
     CsrfUtils::checkCsrfInput(INPUT_POST, dieOnFail: true);
 
@@ -50,17 +51,20 @@ if (isset($_POST["mode"]) and  $_POST["mode"] == "disclosure") {
             exit;
         }
         // update the recorded disclosure in the extended_log table.
-        EventAuditLogger::getInstance()->updateRecordedDisclosure($dates, $event, $recipient_name, $disclosure_desc, $disclosure_id);
+        $updated = EventAuditLogger::getInstance()->updateRecordedDisclosure($dates, $event, $recipient_name, $disclosure_desc, $disclosure_id, $pid);
+        if (!$updated) {
+            $disclosureNotice = xl('That disclosure is not on the open chart.');
+        }
     } else {
         if (!$authWrite && !$authAddonly) {
             echo xlt('Not Authorized');
             exit;
         }
-        // insert the disclosure records in the extended_log table.
+        //insert the disclosure records in the extended_log table.
         EventAuditLogger::getInstance()->recordDisclosure($dates, $event, $pid, $recipient_name, $disclosure_desc, $uname);
     }
     // added ajax submit to record_disclosure thus an exit() 12/19/17
-    exit();
+    exit($disclosureNotice);
 }
 
 if (isset($_GET['deletelid'])) {
@@ -73,7 +77,12 @@ if (isset($_GET['deletelid'])) {
 
     $deletelid = $_GET['deletelid'];
     // function to delete the recorded disclosures
-    EventAuditLogger::getInstance()->deleteDisclosure($deletelid);
+    $deleted = EventAuditLogger::getInstance()->deleteDisclosure($deletelid, $pid);
+    if ($deleted) {
+        header("Location: disclosure_full.php");
+        exit;
+    }
+    $disclosureNotice = xl('That disclosure is not on the open chart.');
 }
 
 $active = $_GET['active'] ?? '';
@@ -89,6 +98,9 @@ $active = $_GET['active'] ?? '';
 <div class="container mt-3">
     <div class="row">
         <div class="col-12">
+            <?php if ($disclosureNotice !== '') { ?>
+                <p class="text-danger"><?php echo text($disclosureNotice); ?></p>
+            <?php } ?>
             <h2 class="title">
                 <?php echo xlt('Disclosures'); ?>
                 <?php echo xlt('for'); ?>&nbsp;

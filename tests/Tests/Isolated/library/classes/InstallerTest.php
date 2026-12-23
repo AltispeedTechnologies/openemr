@@ -2076,11 +2076,10 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        $chainKey = '/path/to/new/site/documents/logs_and_misc/audit-chain.key';
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => $path === $chainKey);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2091,15 +2090,16 @@ final class InstallerTest extends TestCase
         // Not cloning database, so files should be deleted
         $mockFiles = [
             '/path/to/new/site/documents/logs_and_misc/methods/file1.key',
-            '/path/to/new/site/documents/logs_and_misc/methods/file2.cert'
+            '/path/to/new/site/documents/logs_and_misc/methods/file2.cert',
+            $chainKey,
         ];
 
         $mockInstaller->expects($this->once())
             ->method('globPattern')
             ->with('/path/to/new/site/documents/logs_and_misc/methods/*')
-            ->willReturn($mockFiles);
+            ->willReturn(array_slice($mockFiles, 0, 2));
 
-        $mockInstaller->expects($this->exactly(2))
+        $mockInstaller->expects($this->exactly(3))
             ->method('unlinkFile')
             ->willReturnCallback(function ($file) use ($mockFiles): bool {
                 $this->assertContains($file, $mockFiles);
@@ -2199,11 +2199,9 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => false);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2217,7 +2215,6 @@ final class InstallerTest extends TestCase
             ->with('/path/to/new/site/documents/logs_and_misc/methods/*')
             ->willReturn([]);
 
-        // unlinkFile should not be called when no files exist
         $mockInstaller->expects($this->never())
             ->method('unlinkFile');
 
@@ -2238,11 +2235,9 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => false);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2256,7 +2251,6 @@ final class InstallerTest extends TestCase
             ->with('/path/to/new/site/documents/logs_and_misc/methods/*')
             ->willReturn(false);
 
-        // unlinkFile should not be called when glob returns false
         $mockInstaller->expects($this->never())
             ->method('unlinkFile');
 
@@ -2277,10 +2271,9 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/custom/site/path';
         $GLOBALS['OE_SITES_BASE'] = '/custom/sites/base';
 
-        $mockInstaller->expects($this->once())
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/custom/site/path')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => false);
 
         // Verify exact source and destination paths
         $mockInstaller->expects($this->once())

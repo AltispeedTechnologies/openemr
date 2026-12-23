@@ -477,7 +477,24 @@ class QueryUtils
 
     public static function commitTransaction(): void
     {
-        self::getADODB()->CommitTrans();
+        $connection = self::getADODB();
+        if (!$connection instanceof \ADOConnection) {
+            throw new SqlQueryException('COMMIT', 'The database connection is not open.');
+        }
+        if ($connection->transOff) {
+            return;
+        }
+        if ($connection->transCnt) {
+            $connection->transCnt -= 1;
+        }
+        $committed = $connection->execute('COMMIT');
+        $native = $connection->_connectionID;
+        if ($native instanceof \mysqli) {
+            mysqli_autocommit($native, true);
+        }
+        if ($committed === false) {
+            throw new SqlQueryException('COMMIT', 'The database commit failed.');
+        }
     }
 
     public static function rollbackTransaction(): void

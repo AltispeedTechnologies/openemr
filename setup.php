@@ -1300,9 +1300,16 @@ STP2TBLBOT;
                         break;
                     }
 
+                    $triggerFailures = $installer->installAuditTriggers();
+                    $dump_results .= "Creating audit log triggers...\n";
+                    if ($triggerFailures === 0) {
+                        $dump_results .= $ok . ".<br />\n";
+                    } else {
+                        $dump_results .= text((string) $triggerFailures)
+                            . " trigger statements could not be installed."
+                            . " The application still refuses changes to the audit log.<br />\n";
+                    }
                     echo $dump_results;
-                    flush();
-
                     echo "Writing SQL configuration...\n";
                     flush();
                     if (! $installer->write_configuration_file()) {
@@ -1382,6 +1389,8 @@ STP2TBLBOT;
                         echo "$ok<br />\n";
                         flush();
                     }
+
+                    $installer->installAuditChainKey();
 
                     // If user has selected to set MFA App Based 2FA, display QR code to scan
                     $mfa = $installer->get_initial_user_mfa_totp();
