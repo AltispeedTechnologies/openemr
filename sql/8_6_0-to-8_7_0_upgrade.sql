@@ -641,3 +641,12 @@ CREATE INDEX `api_token_user_idx` ON `api_token` (`user_id`);
 #IfNotIndex api_refresh_token api_refresh_token_user_idx
 CREATE INDEX `api_refresh_token_user_idx` ON `api_refresh_token` (`user_id`);
 #EndIf
+
+-- The names layout rule stored a character class that includes the
+-- characters between Z and a, and a separator class PCRE will not
+-- compile. Safe to run again: a repaired row no longer matches.
+UPDATE `list_options`
+SET `notes` = '{"format":{"pattern":"[A-Za-z]+(?:[ ''-][A-Za-z]+)*"}}'
+WHERE `list_id` = 'LBF_Validations'
+AND `option_id` = 'names'
+AND CAST(`notes` AS BINARY) LIKE CAST('%[a-zA-z]%' AS BINARY);
