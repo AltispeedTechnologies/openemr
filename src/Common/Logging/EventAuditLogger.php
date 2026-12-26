@@ -46,7 +46,9 @@ class EventAuditLogger implements AuditLoggerInterface
         $auditConn = DatabaseConnectionFactory::createDbal($opts, false);
 
         $sinks = [];
-        $sinks[] = new Audit\LogTablesSink(conn: $auditConn);
+        $failOpen = $bag->has('audit_log_on_failure')
+            && $bag->getString('audit_log_on_failure') === 'open';
+        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, failOpen: $failOpen, logger: new SystemLogger());
 
         $enableAtna = $bag->getBoolean('enable_atna_audit');
         if ($enableAtna) {
