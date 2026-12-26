@@ -20,9 +20,8 @@ use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Common\Csrf\CsrfUtils;
-use OpenEMR\Common\Http\CurrentRequest;
-use OpenEMR\Common\Http\InputString;
 use OpenEMR\Common\Session\SessionWrapperFactory;
+use OpenEMR\Common\Http\RawPostParser;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Events\Patient\PatientBeforeCreatedAuxEvent;
 use OpenEMR\Services\ContactAddressService;
@@ -142,11 +141,11 @@ if (!OEGlobalsBag::getInstance()->getBoolean('simplified_demographics')) {
         $insuranceTypes[3] = 'tertiary';
     }
 
-    $post = CurrentRequest::get()->request;
     foreach ($insuranceTypes as $n => $insuranceType) {
         // The form names each insurance field i<n><field>, and its select lists form_i<n><field>.
-        $field = static fn(string $name): ?string => InputString::of($post, "i{$n}{$name}");
-        $select = static fn(string $name): ?string => InputString::of($post, "form_i{$n}{$name}");
+        // Read the restored $_POST. The request bag still holds the truncated body.
+        $field = static fn(string $name): ?string => RawPostParser::postedString($_POST, "i{$n}{$name}");
+        $select = static fn(string $name): ?string => RawPostParser::postedString($_POST, "form_i{$n}{$name}");
 
         newInsuranceData(
             $pid,
