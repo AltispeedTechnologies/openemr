@@ -121,6 +121,37 @@ final class StatementRunHandlerTest extends TestCase
         ], $this->output->calls);
     }
 
+    public function testATextDownloadDropsThePageMark(): void
+    {
+        $this->steps->mark = "\x1eS\n";
+
+        try {
+            $this->handle([self::invoice(1, 11)], StatementDelivery::Download);
+            $this->fail('a download ends the request');
+        } catch (DownloadSent) {
+        }
+
+        $stored = file_get_contents($this->batchFile);
+        $this->assertIsString($stored);
+        $this->assertStringNotContainsString("\x1e", $stored);
+        $this->assertStringContainsString('statement 1|', $stored);
+    }
+
+    public function testAPdfBatchKeepsThePageMark(): void
+    {
+        $this->steps->mark = "\x1eW\n";
+
+        try {
+            $this->handle([self::invoice(1, 11)], StatementDelivery::Pdf);
+            $this->fail('a download ends the request');
+        } catch (DownloadSent) {
+        }
+
+        $stored = file_get_contents($this->batchFile);
+        $this->assertIsString($stored);
+        $this->assertStringContainsString("\x1eW\n", $stored);
+    }
+
     public function testAPartialDownloadStillSendsTheFile(): void
     {
         $this->steps->addressFailsFor = [1];
@@ -399,13 +430,15 @@ final class HandlerTestSteps implements StatementRunSteps
         return [];
     }
 
+    public string $mark = '';
+
     public function buildStatement(array $stmt): string
     {
         $pid = is_numeric($stmt['pid'] ?? null) ? (int) $stmt['pid'] : 0;
         if (in_array($pid, $this->addressFailsFor, true) && ($stmt['screen_copy'] ?? false) !== true) {
             throw new StatementAddressException('The address does not fit the envelope window');
         }
-        return in_array($pid, $this->emptyFor, true) ? '' : 'statement ' . $pid . '|';
+        return in_array($pid, $this->emptyFor, true) ? '' : $this->mark . 'statement ' . $pid . '|';
     }
 
     public function saveDocument(int $pid, string $statement, bool $screenCopy = false): ?int
