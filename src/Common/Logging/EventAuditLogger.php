@@ -56,6 +56,29 @@ class EventAuditLogger implements AuditLoggerInterface
             $fallback = static fn (): \Doctrine\DBAL\Connection => self::openSeparateAuditConnection($appOpts);
         }
 
+        $auditConn = self::openSeparateAuditConnection($opts);
+        if ($opts->user !== $appOpts->user) {
+            try {
+                $auditConn->executeQuery('SELECT 1');
+                $auditConn->close();
+            } catch (\Doctrine\DBAL\Exception $failure) {
+                ServiceContainer::getLogger()->error('The audit database account could not connect', [
+                    'exception' => $failure::class,
+                ]);
+                try {
+                    $auditConn->close();
+                } catch (\Doctrine\DBAL\Exception $closeFailure) {
+                    ServiceContainer::getLogger()->error('The audit database account could not be closed', [
+                        'exception' => $closeFailure::class,
+                    ]);
+                }
+                $auditConn = self::openSeparateAuditConnection($appOpts);
+                $auditConn->close();
+            }
+        } else {
+            $auditConn->close();
+        }
+
         $sinks = [];
         $sinks[] = new Audit\LogTablesSink(conn: $auditConn, fallback: $fallback);
 
