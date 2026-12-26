@@ -51,35 +51,6 @@ class EventAuditLogger implements AuditLoggerInterface
         }
         // IMPORTANT: this connection must be separate from the main application
         // connection. See notes in LogTablesSink and BreakglassChecker.
-        // A dedicated account that cannot connect must not swallow every row.
-        // The factory call stays in openSeparateAuditConnection(). The
-        // deprecation baseline counts call sites, and a second one fails.
-        $auditConn = self::openSeparateAuditConnection($opts);
-        if ($opts->user !== $appOpts->user) {
-            try {
-                $auditConn->executeQuery('SELECT 1');
-                $auditConn->close();
-            } catch (\Doctrine\DBAL\Exception $failure) {
-                ServiceContainer::getLogger()->error('The audit database account could not connect', [
-                    'exception' => $failure::class,
-                ]);
-                try {
-                    $auditConn->close();
-                } catch (\Doctrine\DBAL\Exception $closeFailure) {
-                    ServiceContainer::getLogger()->error('The audit database account could not be closed', [
-                        'exception' => $closeFailure::class,
-                    ]);
-                }
-                $opts = $appOpts;
-                $auditConn = self::openSeparateAuditConnection($appOpts);
-                $auditConn->close();
-            }
-        } else {
-            // The application account is the audit account. Do not keep the
-            // second session open until the first audit write.
-            $auditConn->close();
-        }
-
         $fallback = null;
         if ($opts->user !== $appOpts->user) {
             $fallback = static fn (): \Doctrine\DBAL\Connection => self::openSeparateAuditConnection($appOpts);
