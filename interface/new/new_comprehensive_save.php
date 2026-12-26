@@ -20,8 +20,8 @@ use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Common\Csrf\CsrfUtils;
-use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Common\Http\RawPostParser;
+use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Events\Patient\PatientBeforeCreatedAuxEvent;
 use OpenEMR\Services\ContactAddressService;
@@ -35,9 +35,10 @@ if (!AclMain::aclCheckCore('patients', 'demo', '', ['write', 'addonly'])) {
     AccessDeniedHelper::denyWithTemplate("ACL check failed for patients/demo: New Patient", xl("New Patient"));
 }
 
+$postedFields = [];
 $patientFormUnreadable = false;
 try {
-    \OpenEMR\Common\Http\RawPostParser::fromGlobals()->applyToGlobals();
+    $postedFields = \OpenEMR\Common\Http\RawPostParser::fromGlobals()->applyToGlobals();
 } catch (\OpenEMR\Common\Http\RawPostParserException $rawPostFailure) {
     \OpenEMR\BC\ServiceContainer::getLogger()->error('Patient form could not be read', [
         'exception' => $rawPostFailure,
@@ -148,8 +149,8 @@ if (!OEGlobalsBag::getInstance()->getBoolean('simplified_demographics')) {
     foreach ($insuranceTypes as $n => $insuranceType) {
         // The form names each insurance field i<n><field>, and its select lists form_i<n><field>.
         // Read the restored $_POST. The request bag still holds the truncated body.
-        $field = static fn(string $name): ?string => RawPostParser::postedString($_POST, "i{$n}{$name}");
-        $select = static fn(string $name): ?string => RawPostParser::postedString($_POST, "form_i{$n}{$name}");
+        $field = static fn(string $name): ?string => RawPostParser::postedString($postedFields, "i{$n}{$name}");
+        $select = static fn(string $name): ?string => RawPostParser::postedString($postedFields, "form_i{$n}{$name}");
 
         newInsuranceData(
             $pid,
