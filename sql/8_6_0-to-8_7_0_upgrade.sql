@@ -641,4 +641,3 @@ CREATE INDEX `api_token_user_idx` ON `api_token` (`user_id`);
 #IfNotIndex api_refresh_token api_refresh_token_user_idx
 CREATE INDEX `api_refresh_token_user_idx` ON `api_refresh_token` (`user_id`);
 #EndIf
-
