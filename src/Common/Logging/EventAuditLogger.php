@@ -48,7 +48,7 @@ class EventAuditLogger implements AuditLoggerInterface
         $sinks = [];
         $failOpen = $bag->has('audit_log_on_failure')
             && $bag->getString('audit_log_on_failure') === 'open';
-        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, failOpen: $failOpen, logger: ServiceContainer::getLogger());
+        $sinks[] = new Audit\LogTablesSink(conn: $auditConn, failOpen: false, logger: ServiceContainer::getLogger());
 
         $enableAtna = $bag->getBoolean('enable_atna_audit');
         if ($enableAtna) {
@@ -92,6 +92,8 @@ class EventAuditLogger implements AuditLoggerInterface
             config: $auditConfig,
             breakglassChecker: new BreakglassChecker($auditConn),
             clock: ServiceContainer::getClock(),
+            sqlWriteFailOpen: $failOpen,
+            failureLogger: ServiceContainer::getLogger(),
         );
     }
 
@@ -101,6 +103,8 @@ class EventAuditLogger implements AuditLoggerInterface
         private readonly AuditConfig $config,
         private readonly BreakglassCheckerInterface $breakglassChecker,
         private readonly ClockInterface $clock,
+        private readonly bool $sqlWriteFailOpen = false,
+        private readonly ?\Psr\Log\LoggerInterface $failureLogger = null,
     ) {
     }
 
@@ -583,6 +587,19 @@ class EventAuditLogger implements AuditLoggerInterface
 
         $group = $this->session->get('authProvider') ?? "";
         $success = (int)($outcome !== false);
+        if ($this->sqlWriteFailOpen && $querytype !== 'select') {
+            try {
+                $this->recordLogItem($success, $event, $user, $group, $comments, $pid, $category);
+            } catch (\Doctrine\DBAL\Exception $exception) {
+                $this->failureLogger?->error('Audit record was not fully saved', [
+                    'event' => $event,
+                    'category' => $category,
+                    'patientId' => $pid,
+                    'exceptionClass' => $exception::class,
+                ]);
+            }
+            return;
+        }
         $this->recordLogItem($success, $event, $user, $group, $comments, $pid, $category);
     }
 
