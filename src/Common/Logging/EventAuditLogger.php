@@ -43,6 +43,12 @@ class EventAuditLogger implements AuditLoggerInterface
         $bag = OEGlobalsBag::getInstance();
 
         $site = $bag->getString('OE_SITE_DIR');
+        // A console command that skips globals has no site directory.
+        // forSite() would look for /sqlconf.php and throw before the
+        // connection failure path can keep the command running.
+        if ($site === '' || $site === '.' || $site === '/') {
+            return self::loggerWithoutAuditDatabase();
+        }
         $opts = DatabaseConnectionOptions::forSite($site);
         // IMPORTANT: this connection must be separate from the main application
         // connection. See notes in LogTablesSink and BreakglassChecker.
