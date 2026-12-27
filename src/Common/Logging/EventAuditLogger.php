@@ -47,7 +47,13 @@ class EventAuditLogger implements AuditLoggerInterface
         // forSite() would look for /sqlconf.php and throw before the
         // connection failure path can keep the command running.
         if ($site === '' || $site === '.' || $site === '/') {
-            return self::loggerWithoutAuditDatabase();
+            $logger = self::loggerWithoutAuditDatabase();
+            // self is not static when a subclass builds the logger.
+            if (!$logger instanceof static) {
+                throw new \LogicException('The audit logger could not be built');
+            }
+
+            return $logger;
         }
         $opts = DatabaseConnectionOptions::forSite($site);
         // IMPORTANT: this connection must be separate from the main application
