@@ -951,13 +951,13 @@ class EventAuditLogger implements AuditLoggerInterface
     {
         $aliases = [];
         if (Preg::matchAll(
-            '/(?:\bupdate\b|\bjoin\b|,)\s+(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?(?:\s+(?:as\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?)?/i',
+            '/(?:\bupdate(?:\s+(?:low_priority|ignore|quick))*\b|\bjoin\b|,)\s+(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?(?:\s+(?:as\s+)?`?(?!(?:on|join|set|from|left|right|inner|outer|cross|straight_join|where|natural)\b)([A-Za-z_][A-Za-z0-9_]*)`?)?/i',
             self::maskNestedLists($head),
             $matches,
         ) < 1) {
             return $aliases;
         }
-        $stop = ['on', 'join', 'set', 'left', 'right', 'inner', 'outer', 'cross', 'straight_join', 'where', 'natural'];
+        $stop = ['on', 'join', 'set', 'from', 'left', 'right', 'inner', 'outer', 'cross', 'straight_join', 'where', 'natural'];
         foreach ($matches[1] as $index => $tableName) {
             $table = strtolower($tableName);
             $aliases[$table] = $table;
@@ -1272,11 +1272,11 @@ class EventAuditLogger implements AuditLoggerInterface
                     $expectTable = true;
                     continue;
                 }
-                if ($word === 'join') {
+                if ($word === 'join' || $word === 'straight_join') {
                     $expectTable = true;
                     continue;
                 }
-                if (in_array($word, ['where', 'group', 'order', 'having', 'limit', 'union', 'window'], true)) {
+                if (in_array($word, ['where', 'group', 'order', 'having', 'limit', 'union', 'intersect', 'except', 'window'], true)) {
                     $inFrom = false;
                     $expectTable = false;
                     continue;
