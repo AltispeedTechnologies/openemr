@@ -644,10 +644,6 @@ class EventAuditLogger implements AuditLoggerInterface
     }
 
     /**
-     * The page still runs. This request's audit rows are only in the error log.
-     */
-
-    /**
      * The site directory, or an empty string when this process has none.
      * A console command that did not load globals still has the usual
      * sites directory next to this source tree.
@@ -700,6 +696,9 @@ class EventAuditLogger implements AuditLoggerInterface
         return $bag->getBoolean($key);
     }
 
+    /**
+     * The page still runs. This request's audit rows are only in the error log.
+     */
     private static function loggerWithoutAuditDatabase(): self
     {
         return new self(
