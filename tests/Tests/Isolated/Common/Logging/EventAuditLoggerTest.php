@@ -18,7 +18,6 @@ namespace OpenEMR\Tests\Isolated\Common\Logging;
 
 use Doctrine\DBAL\Exception\InvalidArgumentException;
 use Lcobucci\Clock\FrozenClock;
-use Psr\Log\LoggerInterface;
 use OpenEMR\Common\Logging\Audit\Event;
 use OpenEMR\Common\Logging\Audit\SinkInterface;
 use OpenEMR\Common\Logging\AuditConfig;
@@ -29,6 +28,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Session\SessionInterface;
 
 final class EventAuditLoggerTest extends TestCase
@@ -444,12 +444,6 @@ final class EventAuditLoggerTest extends TestCase
         ];
     }
 
-    /**
-     * A logger with patient-record and security-administration events on that
-     * appends every recorded event to $events.
-     *
-     * @param list<Event> $events
-     */
     public function testAnOpenWriteContinuesWhenTheAuditInsertFails(): void
     {
         $sink = $this->createMock(SinkInterface::class);
@@ -519,6 +513,12 @@ final class EventAuditLoggerTest extends TestCase
         );
     }
 
+    /**
+     * A logger with patient-record and security-administration events on that
+     * appends every recorded event to $events.
+     *
+     * @param list<Event> $events
+     */
     private function patientRecordLogger(array &$events, mixed $sessionPid): EventAuditLogger
     {
         $this->session->method('get')->willReturnCallback(

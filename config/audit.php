@@ -40,7 +40,21 @@ return [
     ),
 
     AuditLoggerInterface::class => EventAuditLogger::class,
-    EventAuditLogger::class,
+    EventAuditLogger::class => function (TC $c): EventAuditLogger {
+        $globals = \OpenEMR\Core\OEGlobalsBag::getInstance();
+        $sqlWriteFailOpen = $globals->has('audit_log_on_failure')
+            && $globals->getString('audit_log_on_failure') === 'open';
+
+        return new EventAuditLogger(
+            sink: $c->get(Audit\SinkInterface::class),
+            session: $c->get(\Symfony\Component\HttpFoundation\Session\SessionInterface::class),
+            config: $c->get(AuditConfig::class),
+            breakglassChecker: $c->get(BreakglassCheckerInterface::class),
+            clock: $c->get(ClockInterface::class),
+            sqlWriteFailOpen: $sqlWriteFailOpen,
+            failureLogger: $c->get(\Psr\Log\LoggerInterface::class),
+        );
+    },
 
     AuditConfig::class => function (TC $c): AuditConfig {
         $enabledCategories = array_map(
@@ -60,15 +74,9 @@ return [
         $sinks = [];
         $auditConn = $c->get(ConnectionManager::class)
             ->get(ConnectionType::NonAudited);
-        // Future: make this configurable
-        $failOpen = false;
-        $globals = \OpenEMR\Core\OEGlobalsBag::getInstance();
-        if ($globals->has('audit_log_on_failure')) {
-            $failOpen = $globals->getString('audit_log_on_failure') === 'open';
-        }
         $sinks[] = new Audit\LogTablesSink(
             conn: $auditConn,
-            failOpen: $failOpen,
+            failOpen: false,
             logger: $c->get(\Psr\Log\LoggerInterface::class),
         );
         if ($c->getBool('ATNA_ENABLED')) {
