@@ -1,0 +1,197 @@
+<?php
+
+/**
+ * Hide a social security number in an audit comment.
+ *
+ * A write stores the number encrypted, between markers, so a later reader
+ * can tell which value changed. A search stores [redacted]. The statement
+ * is still recorded. A statement that does not name ss, ssn, or
+ * subscriber_ss is left alone.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Simon Quigley <squigley@altispeed.com>
+ * @copyright Copyright (c) 2026 Simon Quigley <squigley@altispeed.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Common\Logging;
+
+use Composer\Pcre\Preg;
+use OpenEMR\Common\Crypto\CryptoGenException;
+use OpenEMR\Common\Crypto\CryptoInterface;
+use Psr\Log\LoggerInterface;
+
+final class AuditBindRedactor
+{
+    private const START = '{ssn}';
+    private const END = '{/ssn}';
+
+    /**
+     * @param array<int|string, mixed> $binds
+     */
+    public static function comment(
+        string $statement,
+        array $binds,
+        ?CryptoInterface $crypto = null,
+        ?LoggerInterface $logger = null,
+    ): string {
+        if (!self::namesSensitiveColumn($statement)) {
+            return self::withBinds($statement, $binds, static fn (mixed $value): string => self::quote($value));
+        }
+
+        $write = self::isWrite($statement);
+        $statement = self::hideLiterals($statement, $write, $crypto, $logger);
+
+        return self::withBinds(
+            $statement,
+            $binds,
+            static function (mixed $value) use ($write, $crypto, $logger): string {
+                $text = self::asText($value);
+                if ($text === null || !self::isSsnShape($text)) {
+                    return $write ? self::quote($value) : "'[redacted]'";
+                }
+                if (!$write) {
+                    return "'[redacted]'";
+                }
+
+                return self::encrypt($text, $crypto, $logger);
+            }
+        );
+    }
+
+    /**
+     * Show marked numbers to a viewer who may read them. Anyone else sees
+     * [redacted]. The log page already requires admin/users; that is the
+     * check passed in here.
+     */
+    public static function reveal(string $comment, CryptoInterface $crypto, bool $allowed): string
+    {
+        return Preg::replaceCallback(
+            '/\{ssn\}(.*?)\{\/ssn\}/',
+            static function (array $match) use ($crypto, $allowed): string {
+                if (!$allowed) {
+                    return '[redacted]';
+                }
+                try {
+                    return $crypto->decryptFromDatabase($match[1]);
+                } catch (CryptoGenException) {
+                    return '[redacted]';
+                }
+            },
+            $comment
+        );
+    }
+
+    /**
+     * @param array<int|string, mixed> $binds
+     * @param callable(mixed): string $render
+     */
+    private static function withBinds(string $statement, array $binds, callable $render): string
+    {
+        if ($binds === []) {
+            return $statement;
+        }
+        $parts = [];
+        foreach ($binds as $value) {
+            $parts[] = $render($value);
+        }
+
+        return $statement . ' (' . implode(',', $parts) . ')';
+    }
+
+    private static function namesSensitiveColumn(string $statement): bool
+    {
+        return Preg::isMatch('/\b(?:ss|ssn|subscriber_ss)\b/i', $statement);
+    }
+
+    private static function isWrite(string $statement): bool
+    {
+        $verb = strtolower(strtok(ltrim($statement), " \t\n\r") ?: '');
+
+        return in_array($verb, ['insert', 'replace', 'update', 'delete'], true);
+    }
+
+    private static function hideLiterals(
+        string $statement,
+        bool $write,
+        ?CryptoInterface $crypto,
+        ?LoggerInterface $logger,
+    ): string {
+        return Preg::replaceCallback(
+            "/'([^']*)'/",
+            static function (array $match) use ($write, $crypto, $logger): string {
+                if (!self::isSsnShape($match[1])) {
+                    return $match[0];
+                }
+                if (!$write) {
+                    return "'[redacted]'";
+                }
+
+                return self::encrypt($match[1], $crypto, $logger);
+            },
+            $statement
+        );
+    }
+
+    private static function encrypt(string $plain, ?CryptoInterface $crypto, ?LoggerInterface $logger): string
+    {
+        if ($crypto === null) {
+            return "'[redacted]'";
+        }
+        try {
+            $cipher = $crypto->encryptForDatabase($plain);
+        } catch (CryptoGenException $failure) {
+            $logger?->error('Could not encrypt a social security number for the audit comment', [
+                'exception' => $failure,
+            ]);
+
+            return "'[redacted]'";
+        }
+
+        return "'" . self::START . $cipher . self::END . "'";
+    }
+
+    private static function isSsnShape(string $value): bool
+    {
+        $trimmed = trim($value);
+
+        return Preg::isMatch('/\A\d{3}[ -]?\d{2}[ -]?\d{4}\z/', $trimmed);
+    }
+
+    private static function asText(mixed $value): ?string
+    {
+        if (is_string($value)) {
+            return $value;
+        }
+        if (is_int($value)) {
+            return sprintf('%d', $value);
+        }
+        if ($value instanceof \Stringable) {
+            return $value->__toString();
+        }
+
+        return null;
+    }
+
+    private static function quote(mixed $value): string
+    {
+        if (is_string($value)) {
+            $text = $value;
+        } elseif (is_int($value) || is_float($value)) {
+            $text = sprintf('%s', $value);
+        } elseif ($value === null) {
+            $text = '';
+        } elseif (is_bool($value)) {
+            $text = $value ? '1' : '';
+        } elseif ($value instanceof \Stringable) {
+            $text = $value->__toString();
+        } else {
+            $text = get_debug_type($value);
+        }
+
+        return "'" . $text . "'";
+    }
+}

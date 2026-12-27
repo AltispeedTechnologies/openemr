@@ -1,0 +1,183 @@
+<?php
+
+/**
+ * Statements that create and grant the write-only audit database account.
+ *
+ * Names that are not simple identifiers are refused.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Simon Quigley <squigley@altispeed.com>
+ * @copyright Copyright (c) 2026 Simon Quigley <squigley@altispeed.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Common\Logging\Audit;
+
+use Composer\Pcre\Preg;
+
+final readonly class AuditLogGrantPlan
+{
+    public function __construct(
+        public string $database,
+        public string $applicationUser,
+        public string $applicationHost,
+        public string $auditUser,
+        public string $auditHost,
+    ) {
+        self::assertPart($database, '/^[A-Za-z0-9_$-]+\z/', 'The audit database name is not a simple identifier.');
+        foreach ([$applicationUser, $applicationHost, $auditUser, $auditHost] as $name) {
+            self::assertPart($name, '/^[A-Za-z0-9_.:%-]+\z/', 'The audit account name is not a simple identifier.');
+        }
+    }
+
+    public static function accepts(string $database, string $user, string $host): bool
+    {
+        if (Preg::match('/^[A-Za-z0-9_$-]+\z/', $database) !== 1) {
+            return false;
+        }
+        foreach ([$user, $host] as $name) {
+            if (Preg::match('/^[A-Za-z0-9_.:%-]+\z/', $name) !== 1) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static function assertPart(string $name, string $pattern, string $message): void
+    {
+        if ($pattern === "") {
+            throw new \InvalidArgumentException($message);
+        }
+        if (Preg::match($pattern, $name) !== 1) {
+            throw new \InvalidArgumentException($message);
+        }
+    }
+
+    /**
+     * @return array{user: string, host: string}
+     */
+    public static function parseAccount(string $currentUser): array
+    {
+        $account = trim($currentUser, " \t`'\"");
+        $at = strrpos($account, '@');
+        if ($at === false || $at === 0) {
+            throw new \InvalidArgumentException('The database account is not user@host.');
+        }
+
+        return [
+            'user' => trim(substr($account, 0, $at), " `'"),
+            'host' => trim(substr($account, $at + 1), " `'"),
+        ];
+    }
+
+    /**
+     * Exclusive creation: fails if an account at this identity already exists,
+     * so a pre-existing account password is never rotated.
+     */
+    public function createAccountStatement(string $password, string $requireClause = ''): string
+    {
+        if (Preg::match('/^[0-9a-f]+\z/', $password) !== 1) {
+            throw new \InvalidArgumentException('The audit password must be hexadecimal.');
+        }
+        if (!in_array($requireClause, ['', 'REQUIRE SSL', 'REQUIRE X509'], true)) {
+            throw new \InvalidArgumentException('Unsupported audit transport requirement.');
+        }
+        $audit = $this->account($this->auditUser, $this->auditHost);
+        $suffix = $requireClause !== '' ? ' ' . $requireClause : '';
+
+        return 'CREATE USER ' . $audit . " IDENTIFIED BY '" . $password . "'" . $suffix;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function accountStatements(string $password, string $requireClause = ''): array
+    {
+        return [
+            $this->createAccountStatement($password, $requireClause),
+            ...$this->grantStatements(),
+        ];
+    }
+
+    /**
+     * Replace a database-wide GRANT ALL with an explicit list, then remove
+     * update, delete, and drop on the audit tables. Drop is what truncate
+     * requires. A direct revoke of those privileges fails with error 1147
+     * while GRANT ALL is still in place.
+     *
+     * @return list<string>
+     */
+    public static function narrowApplicationStatements(string $database, string $user, string $host): array
+    {
+        if (!self::accepts($database, $user, $host)) {
+            throw new \InvalidArgumentException('The database account name is not a simple identifier.');
+        }
+        $account = "'" . $user . "'@'" . $host . "'";
+        $schema = '`' . $database . '`';
+        // MariaDB will not revoke one table out of a database-wide privilege.
+        // Update, delete, and drop are granted per table instead, skipping
+        // the audit tables. Drop is what truncate requires.
+        $keep = 'SELECT, INSERT, CREATE, REFERENCES, INDEX, ALTER, '
+            . 'CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, '
+            . 'CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER';
+        return [
+            'REVOKE ALL PRIVILEGES ON ' . $schema . '.* FROM ' . $account,
+            'GRANT ' . $keep . ' ON ' . $schema . '.* TO ' . $account,
+        ];
+    }
+
+    /**
+     * @param list<string> $tables
+     * @return list<string>
+     */
+    public static function tablePrivilegeStatements(string $database, string $user, string $host, array $tables): array
+    {
+        if (!self::accepts($database, $user, $host)) {
+            throw new \InvalidArgumentException('The database account name is not a simple identifier.');
+        }
+        $account = "'" . $user . "'@'" . $host . "'";
+        $schema = '`' . $database . '`';
+        $skip = ['log', 'log_comment_encrypt', 'api_log'];
+        $statements = [];
+        foreach ($tables as $table) {
+            if (!is_string($table) || Preg::isMatch('/\A[A-Za-z0-9_]+\z/', $table) !== true || in_array($table, $skip, true)) {
+                continue;
+            }
+            $statements[] = 'GRANT UPDATE, DELETE, DROP ON ' . $schema . '.`' . $table . '` TO ' . $account;
+        }
+
+        return $statements;
+    }
+
+    public function dropAccountStatement(): string
+    {
+        return 'DROP USER ' . $this->account($this->auditUser, $this->auditHost);
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function grantStatements(): array
+    {
+        $audit = $this->account($this->auditUser, $this->auditHost);
+        $database = '`' . $this->database . '`';
+
+        return [
+            'GRANT INSERT ON ' . $database . '.`log` TO ' . $audit,
+            'GRANT INSERT ON ' . $database . '.`log_comment_encrypt` TO ' . $audit,
+            'GRANT INSERT ON ' . $database . '.`api_log` TO ' . $audit,
+            'GRANT SELECT ON ' . $database . '.`gacl_aro` TO ' . $audit,
+            'GRANT SELECT ON ' . $database . '.`gacl_groups_aro_map` TO ' . $audit,
+            'GRANT SELECT ON ' . $database . '.`gacl_aro_groups` TO ' . $audit,
+        ];
+    }
+
+    private function account(string $user, string $host): string
+    {
+        return "'" . $user . "'@'" . $host . "'";
+    }
+}

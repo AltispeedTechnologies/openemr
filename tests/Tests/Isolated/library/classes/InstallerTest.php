@@ -70,6 +70,7 @@ final class InstallerTest extends TestCase
             'set_collation',
             'set_sql_strict',
             'totpClassExists',
+            'chmodFile',
             'touchFile',
             'unlinkFile',
             'writeToFile',
@@ -576,19 +577,26 @@ final class InstallerTest extends TestCase
     public function testGrantPrivileges(): void
     {
         $mockInstaller = $this->createMockInstaller(['dbname' => 'testdb', 'login' => 'testuser', 'loginhost' => 'localhost']);
-
+        $sql = [];
         $mockInstaller->expects($this->exactly(2))
-            ->method('escapeSql')
-            ->willReturnArgument(0);
-
-        $mockInstaller->expects($this->once())
             ->method('execute_sql')
-            ->with("GRANT ALL PRIVILEGES ON testdb.* TO 'testuser'@'localhost'")
-            ->willReturn(true);
+            ->willReturnCallback(static function (string $statement) use (&$sql): bool {
+                $sql[] = $statement;
+
+                return true;
+            });
 
         $result = $mockInstaller->grant_privileges();
 
         $this->assertTrue($result);
+        $this->assertSame(
+            "REVOKE ALL PRIVILEGES ON `testdb`.* FROM 'testuser'@'localhost'",
+            $sql[0],
+        );
+        $this->assertStringContainsString('GRANT SELECT, INSERT, CREATE', $sql[1]);
+        $this->assertStringNotContainsString('UPDATE', $sql[1]);
+        $this->assertStringNotContainsString('DELETE', $sql[1]);
+        $this->assertStringNotContainsString('DROP', $sql[1]);
     }
 
     public function testGrantPrivilegesWithInvalidDatabaseName(): void
@@ -668,6 +676,7 @@ final class InstallerTest extends TestCase
             'create_dumpfiles',
             'disconnect',
             'grant_privileges',
+            'installAuditAccount',
             'igroup_is_valid',
             'install_additional_users',
             'install_gacl',
@@ -749,6 +758,7 @@ final class InstallerTest extends TestCase
             'create_database_user',
             'disconnect',
             'grant_privileges',
+            'installAuditAccount',
             'igroup_is_valid',
             'install_additional_users',
             'install_gacl',
@@ -856,6 +866,7 @@ final class InstallerTest extends TestCase
             'create_dumpfiles',
             'disconnect',
             'grant_privileges',
+            'installAuditAccount',
             'igroup_is_valid',
             'insert_globals',
             'install_additional_users',
@@ -2099,11 +2110,10 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        $chainKey = '/path/to/new/site/documents/logs_and_misc/audit-chain.key';
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => $path === $chainKey);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2114,15 +2124,16 @@ final class InstallerTest extends TestCase
         // Not cloning database, so files should be deleted
         $mockFiles = [
             '/path/to/new/site/documents/logs_and_misc/methods/file1.key',
-            '/path/to/new/site/documents/logs_and_misc/methods/file2.cert'
+            '/path/to/new/site/documents/logs_and_misc/methods/file2.cert',
+            $chainKey,
         ];
 
         $mockInstaller->expects($this->once())
             ->method('globPattern')
             ->with('/path/to/new/site/documents/logs_and_misc/methods/*')
-            ->willReturn($mockFiles);
+            ->willReturn(array_slice($mockFiles, 0, 2));
 
-        $mockInstaller->expects($this->exactly(2))
+        $mockInstaller->expects($this->exactly(3))
             ->method('unlinkFile')
             ->willReturnCallback(function ($file) use ($mockFiles): bool {
                 $this->assertContains($file, $mockFiles);
@@ -2146,11 +2157,11 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        // The site directory is missing. The copied chain key is a second check.
+        $chainKey = '/path/to/new/site/documents/logs_and_misc/audit-chain.key';
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => $path === $chainKey);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2158,12 +2169,17 @@ final class InstallerTest extends TestCase
             ->with('/path/to/sites/source_site', '/path/to/new/site')
             ->willReturn(true);
 
-        // Cloning database, so files should NOT be deleted
+        // Cloning keeps the key and restricts it to the owner.
         $mockInstaller->expects($this->never())
             ->method('globPattern');
 
         $mockInstaller->expects($this->never())
             ->method('unlinkFile');
+
+        $mockInstaller->expects($this->once())
+            ->method('chmodFile')
+            ->with($chainKey, 0600)
+            ->willReturn(true);
 
         $result = $mockInstaller->create_site_directory();
 
@@ -2222,11 +2238,9 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => false);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2240,7 +2254,6 @@ final class InstallerTest extends TestCase
             ->with('/path/to/new/site/documents/logs_and_misc/methods/*')
             ->willReturn([]);
 
-        // unlinkFile should not be called when no files exist
         $mockInstaller->expects($this->never())
             ->method('unlinkFile');
 
@@ -2261,11 +2274,9 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/path/to/new/site';
         $GLOBALS['OE_SITES_BASE'] = '/path/to/sites';
 
-        // Directory does not exist
-        $mockInstaller->expects($this->once())
+        $mockInstaller->expects($this->exactly(1))
             ->method('fileExists')
-            ->with('/path/to/new/site')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => false);
 
         // Copy succeeds
         $mockInstaller->expects($this->once())
@@ -2279,13 +2290,15 @@ final class InstallerTest extends TestCase
             ->with('/path/to/new/site/documents/logs_and_misc/methods/*')
             ->willReturn(false);
 
-        // unlinkFile should not be called when glob returns false
         $mockInstaller->expects($this->never())
             ->method('unlinkFile');
 
         $result = $mockInstaller->create_site_directory();
 
-        $this->assertTrue($result);
+        $this->assertFalse($result);
+        $message = $mockInstaller->error_message;
+        $this->assertIsString($message);
+        $this->assertStringContainsString('unable to list copied encryption methods', $message);
     }
 
     public function testCreateSiteDirectoryUsesCorrectPaths(): void
@@ -2300,10 +2313,9 @@ final class InstallerTest extends TestCase
         $GLOBALS['OE_SITE_DIR'] = '/custom/site/path';
         $GLOBALS['OE_SITES_BASE'] = '/custom/sites/base';
 
-        $mockInstaller->expects($this->once())
+        $mockInstaller->expects($this->exactly(2))
             ->method('fileExists')
-            ->with('/custom/site/path')
-            ->willReturn(false);
+            ->willReturnCallback(static fn (string $path): bool => false);
 
         // Verify exact source and destination paths
         $mockInstaller->expects($this->once())
@@ -2362,6 +2374,106 @@ final class InstallerTest extends TestCase
             $result = $mockInstaller->create_site_directory();
 
             $this->assertTrue($result, 'Failed for clone_database value: ' . json_encode($scenario['clone_database']));
+        }
+    }
+
+    public function testAClonedSiteKeepsTheChainKeyOwnerOnly(): void
+    {
+        $mockInstaller = $this->createMockInstaller([
+            'source_site_id' => 'source',
+            'clone_database' => '1',
+        ]);
+        $GLOBALS['OE_SITE_DIR'] = '/test/site';
+        $GLOBALS['OE_SITES_BASE'] = '/test/sites';
+        $mockInstaller->method('recurse_copy')->willReturn(true);
+        $mockInstaller->method('fileExists')->willReturnCallback(
+            static fn (string $path): bool => str_ends_with($path, 'audit-chain.key')
+        );
+        $mockInstaller->expects($this->once())
+            ->method('chmodFile')
+            ->with('/test/site/documents/logs_and_misc/audit-chain.key', 0600)
+            ->willReturn(true);
+        $mockInstaller->expects($this->never())
+            ->method('unlinkFile');
+
+        $this->assertTrue($mockInstaller->create_site_directory());
+    }
+
+    public function testACloneRestrictsTheChainKeyBeforeTheSiteIsPublished(): void
+    {
+        $root = sys_get_temp_dir() . '/oe-chain-key-' . bin2hex(random_bytes(4));
+        $source = $root . '/source';
+        $dest = $root . '/dest';
+        mkdir($source . '/documents/logs_and_misc', 0777, true);
+        $key = $source . '/documents/logs_and_misc/audit-chain.key';
+        file_put_contents($key, 'chain-key');
+        chmod($key, 0644);
+        $installer = new class (['clone_database' => '1', 'source_site_id' => 'source', 'site' => 'unused'], new NullLogger()) extends Installer {
+            public bool $publishedDuringStaging = true;
+            public int $stagedMode = 0;
+            public string $siteDir = '';
+
+            protected function releaseCopiedSecrets(string $directory): bool
+            {
+                $ok = parent::releaseCopiedSecrets($directory);
+                if (str_contains($directory, '/.site-copy-')) {
+                    $this->publishedDuringStaging = is_dir($this->siteDir);
+                    $stagedKey = $directory . '/documents/logs_and_misc/audit-chain.key';
+                    $mode = fileperms($stagedKey);
+                    $this->stagedMode = is_int($mode) ? ($mode & 0777) : 0;
+                }
+
+                return $ok;
+            }
+        };
+        $installer->siteDir = $dest;
+        $GLOBALS['OE_SITES_BASE'] = $root;
+        $GLOBALS['OE_SITE_DIR'] = $dest;
+        try {
+            $this->assertTrue($installer->create_site_directory());
+            $this->assertFalse($installer->publishedDuringStaging);
+            $this->assertSame(0600, $installer->stagedMode);
+            $this->assertSame(0600, fileperms($dest . '/documents/logs_and_misc/audit-chain.key') & 0777);
+        } finally {
+            (new Filesystem())->remove($root);
+        }
+    }
+
+    public function testAnIndependentCopyDropsTheChainKeyBeforePublish(): void
+    {
+        $root = sys_get_temp_dir() . '/oe-chain-key-' . bin2hex(random_bytes(4));
+        $source = $root . '/source';
+        $dest = $root . '/dest';
+        mkdir($source . '/documents/logs_and_misc/methods', 0777, true);
+        file_put_contents($source . '/documents/logs_and_misc/audit-chain.key', 'chain-key');
+        file_put_contents($source . '/documents/logs_and_misc/methods/a.key', 'method');
+        $installer = new class (['clone_database' => '', 'source_site_id' => 'source', 'site' => 'unused'], new NullLogger()) extends Installer {
+            public bool $publishedDuringStaging = true;
+            public bool $keyRemained = true;
+            public string $siteDir = '';
+
+            protected function releaseCopiedSecrets(string $directory): bool
+            {
+                $ok = parent::releaseCopiedSecrets($directory);
+                if (str_contains($directory, '/.site-copy-')) {
+                    $this->publishedDuringStaging = is_dir($this->siteDir);
+                    $this->keyRemained = is_file($directory . '/documents/logs_and_misc/audit-chain.key');
+                }
+
+                return $ok;
+            }
+        };
+        $installer->siteDir = $dest;
+        $GLOBALS['OE_SITES_BASE'] = $root;
+        $GLOBALS['OE_SITE_DIR'] = $dest;
+        try {
+            $this->assertTrue($installer->create_site_directory());
+            $this->assertFalse($installer->publishedDuringStaging);
+            $this->assertFalse($installer->keyRemained);
+            $this->assertFileDoesNotExist($dest . '/documents/logs_and_misc/audit-chain.key');
+            $this->assertFileDoesNotExist($dest . '/documents/logs_and_misc/methods/a.key');
+        } finally {
+            (new Filesystem())->remove($root);
         }
     }
 
@@ -2496,8 +2608,10 @@ final class InstallerTest extends TestCase
 
         // Directory does not exist
         $mockInstaller->method('fileExists')
-            ->with('/test/new/site/dir')
-            ->willReturn(false);
+            ->willReturnMap([
+                ['/test/new/site/dir', false],
+                ['/test/new/site/dir/documents/logs_and_misc/audit-chain.key', false],
+            ]);
         $mockInstaller->expects($this->once())->method('recurse_copy')->willReturn(true);
 
         // Mock successful file operations
@@ -3186,6 +3300,7 @@ final class InstallerTest extends TestCase
             'set_collation',
             'set_sql_strict',
             'totpClassExists',
+            'chmodFile',
             'touchFile',
             'unlinkFile',
             'user_database_connection',
@@ -3783,7 +3898,7 @@ final class InstallerTest extends TestCase
         // Five calls total: SET autocommit=0, START TRANSACTION, the assembled
         // UPDATE statement, COMMIT, SET autocommit=1.
         $executedSql = [];
-        $mockInstaller->expects($this->exactly(5))
+        $mockInstaller->expects($this->exactly(2))
             ->method('execute_sql')
             ->willReturnCallback(function ($sql) use (&$executedSql): bool {
                 $executedSql[] = $sql;
@@ -3862,7 +3977,7 @@ final class InstallerTest extends TestCase
             );
 
         $executedSql = [];
-        $mockInstaller->expects($this->exactly(5))
+        $mockInstaller->expects($this->exactly(2))
             ->method('execute_sql')
             ->willReturnCallback(function ($sql) use (&$executedSql): bool {
                 $executedSql[] = $sql;
@@ -3910,4 +4025,99 @@ final class InstallerTest extends TestCase
             ->onlyMethods(['openFile', 'atEndOfFile', 'getLine', 'execute_sql', 'closeFile'])
             ->getMock();
     }
+
+    public function testInstallAuditAccountCreatesTheUserAndStoresTheCredential(): void
+    {
+        $installer = $this->createMockInstaller([
+            'site' => 'auditacct',
+            'loginhost' => 'localhost',
+            'dbname' => 'openemr',
+            'login' => 'openemr',
+        ], [
+            'auditAccountAlreadyExists',
+            'disconnect',
+            'root_database_connection',
+            'user_database_connection',
+        ]);
+        $siteDir = $GLOBALS['OE_SITES_BASE'] . '/auditacct';
+        mkdir($siteDir . '/documents/logs_and_misc', 0700, true);
+        $sql = [];
+        try {
+            $installer->method('auditAccountAlreadyExists')->willReturn(false);
+            $installer->method('root_database_connection')->willReturn(true);
+            $installer->method('user_database_connection')->willReturn(true);
+            $installer->method('disconnect')->willReturn(true);
+            $installer->method('execute_sql')->willReturnCallback(
+                static function (string $statement, bool $showError = true) use (&$sql): bool {
+                    $sql[] = $statement;
+
+                    return true;
+                }
+            );
+
+            $this->assertTrue($installer->installAuditAccount());
+            $this->assertNotEmpty($sql);
+            $create = array_values(array_filter($sql, static fn(string $s): bool => str_starts_with($s, 'CREATE USER ')));
+            $this->assertCount(1, $create);
+            $this->assertStringNotContainsString('IF NOT EXISTS', $create[0]);
+            $this->assertStringNotContainsString('ALTER USER', implode("\n", $sql));
+            $grants = array_values(array_filter(
+                $sql,
+                static fn(string $s): bool => str_starts_with($s, 'GRANT INSERT ON') || str_starts_with($s, 'GRANT SELECT ON'),
+            ));
+            $this->assertCount(6, $grants);
+            $this->assertStringContainsString('INSERT ON `openemr`.`log`', $grants[0]);
+            $path = $siteDir . '/documents/logs_and_misc/audit-db.php';
+            $this->assertFileExists($path);
+            $this->assertSame(0600, fileperms($path) & 0777);
+            $decoded = include $path;
+            $this->assertIsArray($decoded);
+            $this->assertSame('oe_audit_' . substr(hash('sha256', 'openemr'), 0, 12), $decoded['user']);
+            $this->assertIsString($decoded['password']);
+            $this->assertStringContainsString($decoded['password'], $create[0]);
+            $rendered = (string) shell_exec('php ' . escapeshellarg($path));
+            $this->assertSame('', $rendered);
+        } finally {
+            (new Filesystem())->remove($siteDir);
+        }
+    }
+
+    public function testInstallAuditAccountLeavesAnExistingAccountUntouched(): void
+    {
+        $installer = $this->createMockInstaller([
+            'site' => 'auditacct',
+            'loginhost' => 'localhost',
+        ], [
+            'auditAccountAlreadyExists',
+            'disconnect',
+            'root_database_connection',
+            'user_database_connection',
+        ]);
+        $siteDir = $GLOBALS['OE_SITES_BASE'] . '/auditacct';
+        mkdir($siteDir . '/documents/logs_and_misc', 0700, true);
+        try {
+            $installer->method('auditAccountAlreadyExists')->willReturn(true);
+            $sql = [];
+            $installer->method('execute_sql')->willReturnCallback(
+                static function (string $statement, bool $showError = true) use (&$sql): bool {
+                    $sql[] = $statement;
+
+                    return true;
+                }
+            );
+            $installer->method('root_database_connection')->willReturn(true);
+            $installer->method('user_database_connection')->willReturn(true);
+            $installer->method('disconnect')->willReturn(true);
+
+            $this->assertTrue($installer->installAuditAccount());
+            $this->assertFileDoesNotExist($siteDir . '/documents/logs_and_misc/audit-db.php');
+            $joined = implode("\n", $sql);
+            $this->assertStringNotContainsString('CREATE USER', $joined);
+            $this->assertStringContainsString('REVOKE ALL PRIVILEGES ON `openemr`.*', $joined);
+            $this->assertStringNotContainsString('CREATE USER', $joined);
+        } finally {
+            (new Filesystem())->remove($siteDir);
+        }
+    }
+
 }

@@ -9,10 +9,12 @@
  * @author    Ranganath Pathak <pathak@scrs1.org>
  * @author    Brady Miller <brady.g.miller@gmail.com>
  * @author    Michael A. Smith <michael@opencoreemr.com>
+ * @author    Simon Quigley <squigley@altispeed.com>
  * @copyright Copyright (c) 2010 Andrew Moore <amoore@cpan.org>
  * @copyright Copyright (c) 2019 Ranganath Pathak <pathak@scrs1.org>
  * @copyright Copyright (c) 2019 Brady Miller <brady.g.miller@gmail.com>
  * @copyright Copyright (c) 2025-2026 OpenCoreEMR Inc <https://opencoreemr.com/>
+ * @copyright Copyright (c) 2026 Simon Quigley <squigley@altispeed.com>
  * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
  */
 
@@ -24,6 +26,8 @@ use OpenEMR\Common\Crypto\KeyVersion;
 use OpenEMR\Common\Crypto\PasswordBasedCrypto;
 use OpenEMR\Common\Installer\InstallerInterface;
 use OpenEMR\Common\Installer\SiteCopySource;
+use OpenEMR\Common\Logging\Audit\AuditDatabaseCredential;
+use OpenEMR\Common\Logging\Audit\AuditLogGrantPlan;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Core\VersionFile;
 use OpenEMR\Gacl\GaclApi;
@@ -421,7 +425,19 @@ class Installer implements InstallerInterface
      */
     public function grant_privileges(): bool
     {
-        return $this->execute_sql("GRANT ALL PRIVILEGES ON " . $this->escapeDatabaseName($this->dbname) . ".* TO '" . $this->escapeSql($this->login) . "'@'" . $this->escapeSql($this->loginhost) . "'");
+        $this->escapeDatabaseName($this->dbname);
+        if (!\OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::accepts($this->dbname, $this->login, $this->loginhost)) {
+            $this->die('Illegal character(s) in database name');
+
+            return false;
+        }
+        foreach (\OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::narrowApplicationStatements($this->dbname, $this->login, $this->loginhost) as $statement) {
+            if ($this->execute_sql($statement) === false) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
   /**
@@ -713,16 +729,19 @@ class Installer implements InstallerInterface
             }
             $source_directory      = $GLOBALS['OE_SITES_BASE'] . "/" . $this->source_site_id;
             $destination_directory = $GLOBALS['OE_SITE_DIR'];
+            if (!is_string($destination_directory) || $destination_directory === '') {
+                $this->error_message = 'The site directory is not set.';
+                return false;
+            }
             if (! $this->recurse_copy($source_directory, $destination_directory)) {
                 $this->error_message = "unable to copy directory: '$source_directory' to '$destination_directory'. " . $this->error_message;
                 return false;
             }
-            // the new site will create it's own keys so okay to delete these copied from the source site
-            if (!$this->clone_database) {
-                $files = $this->globPattern($destination_directory . "/documents/logs_and_misc/methods/*");
-                if ($files !== false) {
-                    array_map($this->unlinkFile(...), $files);
-                }
+            // The copy publishes only after the staging tree is restricted.
+            // Repeat the check on the published path so a mocked copy still
+            // has to drop or lock the same files.
+            if (!$this->releaseCopiedSecrets($destination_directory)) {
+                return false;
             }
         }
 
@@ -816,6 +835,10 @@ $config = ' . $configMarker . '; /////////////
             opcache_invalidate($this->conffile, true);
         }
         // @codeCoverageIgnoreEnd
+
+        // Gacl and the audit logger keep the first read of this file.
+        // The rewrite above is invisible to them until that read is dropped.
+        DatabaseConnectionOptions::forgetSite(dirname($this->conffile));
 
         return true;
     }
@@ -1445,6 +1468,146 @@ $config = ' . $configMarker . '; /////////////
         return true;
     }
 
+
+    /**
+     * Create the insert-only audit account with the root connection.
+     *
+     * CREATE USER is exclusive, so an account that already exists keeps
+     * its password. The credential file is written only when this process
+     * can store it. Otherwise the application account still appends.
+     */
+    public function installAuditAccount(): bool
+    {
+        if ($this->no_root_db_access) {
+            return true;
+        }
+        $base = $GLOBALS['OE_SITES_BASE'] ?? '';
+        if (!is_string($base) || $base === '') {
+            return true;
+        }
+        $siteDir = $base . '/' . $this->site;
+        if (!AuditDatabaseCredential::canStore($siteDir)) {
+            return true;
+        }
+        if (AuditDatabaseCredential::read($siteDir) instanceof AuditDatabaseCredential) {
+            return true;
+        }
+        if (!AuditLogGrantPlan::accepts($this->dbname, $this->login, $this->loginhost)) {
+            return true;
+        }
+
+        $auditUser = 'oe_audit_' . substr(hash('sha256', $this->dbname), 0, 12);
+        $plan = new AuditLogGrantPlan(
+            database: $this->dbname,
+            applicationUser: $this->login,
+            applicationHost: $this->loginhost,
+            auditUser: $auditUser,
+            auditHost: $this->loginhost,
+        );
+        $this->disconnect();
+        if (!$this->root_database_connection()) {
+            $this->user_database_connection();
+
+            return true;
+        }
+        foreach (\OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::narrowApplicationStatements($this->dbname, $this->login, $this->loginhost) as $statement) {
+            $this->execute_sql($statement, false);
+        }
+        foreach (\OpenEMR\Common\Logging\Audit\AuditLogGrantPlan::tablePrivilegeStatements($this->dbname, $this->login, $this->loginhost, $this->applicationTableNames()) as $statement) {
+            $this->execute_sql($statement, false);
+        }
+        if ($this->auditAccountAlreadyExists($auditUser, $this->loginhost) !== false) {
+            $this->disconnect();
+            $this->user_database_connection();
+
+            return true;
+        }
+
+        $password = bin2hex(random_bytes(24));
+        $requireClause = '';
+        if (getenv('FORCE_DATABASE_X509_CONNECT', true) == 1) {
+            $requireClause = 'REQUIRE X509';
+        } elseif (getenv('FORCE_DATABASE_SSL_CONNECT', true) == 1) {
+            $requireClause = 'REQUIRE SSL';
+        }
+        $created = $this->execute_sql($plan->createAccountStatement($password, $requireClause), false);
+        if ($created === false) {
+            $this->disconnect();
+            $this->user_database_connection();
+
+            return true;
+        }
+        foreach ($plan->grantStatements() as $statement) {
+            if ($this->execute_sql($statement, false) === false) {
+                $this->execute_sql($plan->dropAccountStatement(), false);
+                $this->disconnect();
+                $this->user_database_connection();
+
+                return true;
+            }
+        }
+        try {
+            AuditDatabaseCredential::create($auditUser, $password)->write($siteDir);
+        } catch (\RuntimeException $failure) {
+            $this->logger->error('Unable to store the audit database account', ['exception' => $failure]);
+            $this->execute_sql($plan->dropAccountStatement(), false);
+        }
+        $this->disconnect();
+        $this->user_database_connection();
+
+        return true;
+    }
+
+    /**
+     * True when the audit account is already present, false when it is
+     * absent, null when the server did not answer.
+     */
+
+    /**
+     * @return list<string>
+     */
+    protected function applicationTableNames(): array
+    {
+        $result = $this->execute_sql('SHOW FULL TABLES WHERE Table_type = \'BASE TABLE\'', false);
+        if (!$result instanceof \mysqli_result) {
+            return [];
+        }
+        $names = [];
+        while (true) {
+            $row = $this->mysqliFetchArray($result, MYSQLI_NUM);
+            if (!is_array($row)) {
+                break;
+            }
+            $name = $row[0] ?? null;
+            if (is_string($name)) {
+                $names[] = $name;
+            }
+        }
+
+        return $names;
+    }
+
+    protected function auditAccountAlreadyExists(string $user, string $host): ?bool
+    {
+        $escapedUser = $this->escapeSql($user);
+        $escapedHost = $this->escapeSql($host);
+        $check = $this->execute_sql(
+            "SELECT user FROM mysql.user WHERE user = '{$escapedUser}' AND host = '{$escapedHost}'",
+            false
+        );
+        if ($check === false) {
+            $check = $this->execute_sql(
+                "SELECT user FROM mysql.global_priv WHERE user = '{$escapedUser}' AND host = '{$escapedHost}'",
+                false
+            );
+        }
+        if ($check === false) {
+            return null;
+        }
+
+        return $this->mysqliNumRows($check) > 0;
+    }
+
     /** Validate settings, prepare the database and commit the site configuration. */
     public function quick_install(): bool
     {
@@ -1567,6 +1730,10 @@ $config = ' . $configMarker . '; /////////////
             return false;
         }
 
+        // The application connection cannot create a user. Root can.
+        // A failure here leaves the application account appending.
+        $this->installAuditAccount();
+
         // Load the version information, globals settings,
         // initial user, and set up gacl access controls.
         // (applicable if not cloning from another database)
@@ -1621,7 +1788,49 @@ $config = ' . $configMarker . '; /////////////
         // admin row — manifesting as a flaky AclMain::aclCheckCore()
         // failure in Kubernetes CI.
         $this->logger->debug('Committing configuration file ($config = 1)');
-        return $this->write_configuration_file(configured: true);
+        if (! $this->write_configuration_file(configured: true)) {
+            return false;
+        }
+
+        $this->installAuditChainKey();
+
+        return true;
+    }
+
+    /**
+     * A new ledger gets a chain key. A copied ledger that already has
+     * links does not, so a missing key is not replaced.
+     */
+    public function installAuditChainKey(): void
+    {
+        $this->provisionAuditChainKey();
+    }
+
+    private function provisionAuditChainKey(): void
+    {
+        if (!$this->dbh instanceof \mysqli) {
+            return;
+        }
+        $siteDir = \OpenEMR\Core\OEGlobalsBag::getInstance()->getString('OE_SITE_DIR');
+        if ($siteDir === '' && str_ends_with($this->conffile, '/sqlconf.php')) {
+            $siteDir = dirname($this->conffile);
+        }
+        if ($siteDir === '' || $siteDir === '.' || $siteDir === '/') {
+            return;
+        }
+        $alreadyChained = false;
+        try {
+            $result = $this->dbh->query(
+                "SELECT 1 FROM log_comment_encrypt WHERE version >= 5 AND chain IS NOT NULL AND chain <> '' LIMIT 1"
+            );
+            $alreadyChained = $result instanceof \mysqli_result && $result->fetch_row() !== null;
+            if ($result instanceof \mysqli_result) {
+                $result->free();
+            }
+        } catch (\mysqli_sql_exception) {
+            return;
+        }
+        \OpenEMR\Common\Logging\Audit\AuditChainKey::provisionOpenLedger($siteDir, $alreadyChained);
     }
 
     /**
@@ -1783,6 +1992,44 @@ $config = ' . $configMarker . '; /////////////
     }
 
     /**
+     * Drop or lock copied secrets before the staging directory is renamed
+     * into place. The published tree must not appear world-readable first.
+     */
+    protected function releaseCopiedSecrets(string $directory): bool
+    {
+        $chainKey = $directory . '/documents/logs_and_misc/audit-chain.key';
+        if (!$this->clone_database) {
+            $files = $this->globPattern($directory . '/documents/logs_and_misc/methods/*');
+            if ($files === false) {
+                $this->error_message = "unable to list copied encryption methods in '$directory'";
+                return false;
+            }
+            foreach ($files as $file) {
+                if (!is_string($file)) {
+                    $this->error_message = "unable to remove a copied secret in '$directory'";
+                    return false;
+                }
+                if (!$this->unlinkFile($file)) {
+                    $this->error_message = "unable to remove copied secret: '$file'";
+                    return false;
+                }
+            }
+            if ($this->fileExists($chainKey) && !$this->unlinkFile($chainKey)) {
+                $this->error_message = "unable to remove copied chain key: '$chainKey'";
+                return false;
+            }
+
+            return true;
+        }
+        if ($this->fileExists($chainKey) && !$this->chmodFile($chainKey, 0600)) {
+            $this->error_message = "unable to restrict copied chain key: '$chainKey'";
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Publish only complete sites. A retry treats an existing destination as ready.
      */
     protected function recurse_copy(string $src, string $dst): bool
@@ -1796,6 +2043,9 @@ $config = ' . $configMarker . '; /////////////
         $published = false;
         try {
             if (!$this->copySiteContents($src, $staging)) {
+                return false;
+            }
+            if (!$this->releaseCopiedSecrets($staging)) {
                 return false;
             }
             if (file_exists($dst) || !@rename($staging, $dst)) {
@@ -2364,6 +2614,16 @@ SETHLP;
     protected function unlinkFile(string $filename): bool
     {
         return unlink($filename);
+    }
+
+    /**
+     * Wrapper for chmod to facilitate unit testing.
+     *
+     * @codeCoverageIgnore
+     */
+    protected function chmodFile(string $filename, int $mode): bool
+    {
+        return chmod($filename, $mode);
     }
 
     /**
