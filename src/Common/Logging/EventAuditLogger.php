@@ -963,7 +963,7 @@ class EventAuditLogger implements AuditLoggerInterface
     {
         $aliases = [];
         if (Preg::matchAll(
-            '/(?:\bupdate(?:\s+(?:low_priority|ignore|quick))*\b|\bjoin\b|,)\s+(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?(?:\s+(?:as\s+)?`?(?!(?:on|join|set|from|left|right|inner|outer|cross|straight_join|where|natural)\b)([A-Za-z_][A-Za-z0-9_]*)`?)?/i',
+            '/(?:\bupdate(?:\s+(?:low_priority|ignore|quick))*\b|\b(?:straight_join|join)\b|,)\s+(?:`?[A-Za-z0-9_]+`?\s*\.\s*)?`?([A-Za-z0-9_]+)`?(?:\s+(?:as\s+)?`?(?!(?:on|join|set|from|left|right|inner|outer|cross|straight_join|where|natural)\b)([A-Za-z_][A-Za-z0-9_]*)`?)?/i',
             self::maskNestedLists($head),
             $matches,
         ) < 1) {
