@@ -19,11 +19,16 @@ use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Common\Csrf\CsrfUtils;
 use OpenEMR\Common\Database\LayoutColumnUpdate;
 use OpenEMR\Common\Database\QueryUtils;
+use OpenEMR\Common\Database\SqlQueryException;
+use OpenEMR\Common\ESign\SignatureWriteLock;
 use OpenEMR\Common\Forms\CoreFormToPortalUtility;
 use OpenEMR\Common\Forms\EncounterFormAccess;
+use OpenEMR\Common\Http\CurrentRequest;
 use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Core\Header;
 use OpenEMR\Core\OEGlobalsBag;
+use OpenEMR\Services\LBF\Controller\GenerateController;
+use OpenEMR\Services\LBF\LayoutCatalog;
 
 // block of code to securely support use by the patient portal
 // Need access to classes, so run autoloader now instead of in globals.php.
@@ -37,6 +42,11 @@ if ($patientPortalSession) {
 }
 
 require_once "../../globals.php";
+$statement = CurrentRequest::get()->query->getString('statement');
+if ($statement !== '') {
+    \OpenEMR\Services\LBF\StatementEntry::dispatch($statement);
+    exit;
+}
 require_once "$srcdir/options.inc.php";
 require_once OEGlobalsBag::getInstance()->getProjectDir() . '/custom/code_types.inc.php';
 require_once "$srcdir/FeeSheetHtml.class.php";
@@ -269,6 +279,20 @@ if (
 
     $my_form_id = $formid ?: $newid;
 
+    $statementField = '';
+    $statementLocked = false;
+    $statementKept = false;
+    if ($formid) {
+        try {
+            $statementField = (new LayoutCatalog())->configuredParagraphField($formname);
+        } catch (SqlQueryException) {
+            $statementField = '';
+        }
+        if ($statementField !== '') {
+            $statementLocked = SignatureWriteLock::acquire('forms', (int) $my_form_id);
+        }
+    }
+
     // If there is an issue ID, update it in the forms table entry.
     if (isset($_POST['form_issue_id'])) {
         sqlStatement(
@@ -351,6 +375,34 @@ if (
         }
 
         // It's a normal form field, save to lbf_data.
+        // A statement paragraph opened before generate ran must not replace that text.
+        if ($formid && $field_id === $statementField && $statementField !== '') {
+            $storedText = '';
+            $storedRow = sqlQuery(
+                "SELECT field_value FROM lbf_data WHERE form_id = ? AND field_id = ?",
+                [$formid, $field_id]
+            );
+            if (is_array($storedRow)) {
+                $rawStored = $storedRow['field_value'] ?? '';
+                $storedText = is_scalar($rawStored) ? (string) $rawStored : '';
+            }
+            $postedBaseline = '';
+            if (isset($_POST['form_statement_baseline']) && is_string($_POST['form_statement_baseline'])) {
+                $postedBaseline = $_POST['form_statement_baseline'];
+            }
+            if (
+                !$statementLocked
+                || !GenerateController::paragraphIsCurrent(
+                    $postedBaseline,
+                    (int) $my_form_id,
+                    $statementField,
+                    $storedText
+                )
+            ) {
+                $statementKept = true;
+                continue;
+            }
+        }
         if ($formid) { // existing form
             if ($value === '') {
                 $query = "DELETE FROM lbf_data WHERE " .
@@ -372,18 +424,30 @@ if (
         }
     } // end while save
 
+    if ($statementLocked) {
+        SignatureWriteLock::release('forms', (int) $my_form_id);
+    }
+    if ($statementKept) {
+        $kept = xl('The statement paragraph changed after this form was opened, so that field was not saved.');
+        $alertmsg = $alertmsg === '' ? $kept : $alertmsg . ' ' . $kept;
+    }
+
     // Save any history data that was collected above.
     if (!empty($newhistorydata)) {
         updateHistoryData($pid, $newhistorydata);
     }
-    // until more testing can be done to understand impact of sequential field saving (which demographics_save and new_comprehensive_save don't do),
-    // we will handle the employer_data saving this way for now.
-    if (!empty($newPatientData)) {
-        if (!OEGlobalsBag::getInstance()->getBoolean('omit_employers')) {
-            updateEmployerData($pid, [
-                'occupation' => $newPatientData['occupation']
-                ,'industry' => $newPatientData['industry']
-            ]);
+    // Occupation and industry on the patient form are mirrored onto employer_data.
+    // Any other patient field must not blank those columns.
+    if (!OEGlobalsBag::getInstance()->getBoolean('omit_employers')) {
+        $employerUpdate = [];
+        if (array_key_exists('occupation', $newPatientData)) {
+            $employerUpdate['occupation'] = $newPatientData['occupation'];
+        }
+        if (array_key_exists('industry', $newPatientData)) {
+            $employerUpdate['industry'] = $newPatientData['industry'];
+        }
+        if ($employerUpdate !== []) {
+            updateEmployerData($pid, $employerUpdate);
         }
     }
 
@@ -952,6 +1016,27 @@ if (
         echo "<form method='post' class='form-inline' " .
             "action='$rootdir/forms/LBF/new.php?formname=" . attr_url($formname) . "&id=" . attr_url($formid) . "&formOrigin=" . attr_url($form_origin) . "&isPortal=" . attr_url($patient_portal) . "' " .
             "onsubmit='return validate(this)'>\n";
+        if ($formid) {
+            try {
+                $renderedStatementField = (new LayoutCatalog())->configuredParagraphField($formname);
+            } catch (SqlQueryException) {
+                $renderedStatementField = '';
+            }
+            if ($renderedStatementField !== '') {
+                $renderedStored = sqlQuery(
+                    "SELECT field_value FROM lbf_data WHERE form_id = ? AND field_id = ?",
+                    [$formid, $renderedStatementField]
+                );
+                $renderedText = '';
+                if (is_array($renderedStored)) {
+                    $rawRendered = $renderedStored['field_value'] ?? '';
+                    $renderedText = is_scalar($rawRendered) ? (string) $rawRendered : '';
+                }
+                echo "<input type='hidden' name='form_statement_baseline' value='"
+                    . attr(GenerateController::paragraphBaseline((int) $formid, $renderedStatementField, $renderedText))
+                    . "' />\n";
+            }
+        }
         ?>
         <!-- row width will size to col content width -->
         <!-- We need all possible viewport width sjp w-100 -->

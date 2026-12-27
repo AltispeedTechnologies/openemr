@@ -23,6 +23,7 @@ use Doctrine\DBAL\{
     DriverManager,
 };
 use mysqli;
+use OpenEMR\Common\Database\DatabaseConnectException;
 use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Core\OEGlobalsBag;
 use RuntimeException;
@@ -72,20 +73,25 @@ class DatabaseConnectionFactory
         }
 
         $conn->port = $config->port;
-        if ($persistent) {
-            $conn->PConnect(
+        $connected = $persistent
+            ? $conn->PConnect(
+                argHostname: $config->host,
+                argUsername: $config->user,
+                argPassword: $config->password,
+                argDatabaseName: $config->dbname,
+            )
+            : $conn->Connect(
                 argHostname: $config->host,
                 argUsername: $config->user,
                 argPassword: $config->password,
                 argDatabaseName: $config->dbname,
             );
-        } else {
-            $conn->Connect(
-                argHostname: $config->host,
-                argUsername: $config->user,
-                argPassword: $config->password,
-                argDatabaseName: $config->dbname,
-            );
+        if ($connected !== true) {
+            $driverError = $conn->ErrorMsg();
+            $detail = $driverError !== ''
+                ? $driverError
+                : 'The database connection failed.';
+            throw new DatabaseConnectException($detail);
         }
 
         $conn->ExecuteNoLog("SET NAMES '$config->charset'");
@@ -160,6 +166,9 @@ class DatabaseConnectionFactory
         ParameterBag $globals,
         SessionInterface $session,
     ): bool {
+        if (!self::persistenceAllowedForSapi(PHP_SAPI)) {
+            return false;
+        }
         if ($globals->getBoolean('connection_pooling_off')) {
             return false;
         }
@@ -177,6 +186,9 @@ class DatabaseConnectionFactory
      */
     public static function detectConnectionPersistenceFromGlobalState(): bool
     {
+        if (!self::persistenceAllowedForSapi(PHP_SAPI)) {
+            return false;
+        }
         // If connection pooling is explicitly disabled, return false
         if (!empty(OEGlobalsBag::getInstance()->get('connection_pooling_off'))) {
             return false;
@@ -192,6 +204,16 @@ class DatabaseConnectionFactory
         }
 
         return false;
+    }
+
+    /**
+     * A web worker lives across requests. A persistent database connection
+     * then stays open until that worker exits. Idle workers do not release
+     * it, and the worker pool can grow past the database connection limit.
+     */
+    public static function persistenceAllowedForSapi(string $sapi): bool
+    {
+        return !in_array($sapi, ['fpm-fcgi', 'apache2handler', 'cgi-fcgi', 'litespeed'], true);
     }
 
     private static function loadAdodbClasses(): void

@@ -31,6 +31,7 @@ if (!AclMain::aclCheckCore('patients', 'disclosure')) {
 }
 $authWrite = AclMain::aclCheckCore('patients', 'disclosure', '', 'write');
 $authAddonly = AclMain::aclCheckCore('patients', 'disclosure', '', 'addonly');
+$disclosureNotice = '';
 
 //retrieve the user name
 $res = sqlQuery("select username from users where username=?", [$session->get("authUser")]);
@@ -49,8 +50,11 @@ if (isset($_POST["mode"]) and  $_POST["mode"] == "disclosure") {
             echo xlt('Not Authorized');
             exit;
         }
-        //update the recorded disclosure in the extended_log table.
-        EventAuditLogger::getInstance()->updateRecordedDisclosure($dates, $event, $recipient_name, $disclosure_desc, $disclosure_id);
+        // update the recorded disclosure in the extended_log table.
+        $updated = EventAuditLogger::getInstance()->updateRecordedDisclosure($dates, $event, $recipient_name, $disclosure_desc, $disclosure_id, $pid);
+        if (!$updated) {
+            $disclosureNotice = xl('That disclosure is not on the open chart.');
+        }
     } else {
         if (!$authWrite && !$authAddonly) {
             echo xlt('Not Authorized');
@@ -60,7 +64,7 @@ if (isset($_POST["mode"]) and  $_POST["mode"] == "disclosure") {
         EventAuditLogger::getInstance()->recordDisclosure($dates, $event, $pid, $recipient_name, $disclosure_desc, $uname);
     }
     // added ajax submit to record_disclosure thus an exit() 12/19/17
-    exit();
+    exit($disclosureNotice);
 }
 
 if (isset($_GET['deletelid'])) {
@@ -72,8 +76,13 @@ if (isset($_GET['deletelid'])) {
     }
 
     $deletelid = $_GET['deletelid'];
-    //function to delete the recorded disclosures
-    EventAuditLogger::getInstance()->deleteDisclosure($deletelid);
+    // function to delete the recorded disclosures
+    $deleted = EventAuditLogger::getInstance()->deleteDisclosure($deletelid, $pid);
+    if ($deleted) {
+        header("Location: disclosure_full.php");
+        exit;
+    }
+    $disclosureNotice = xl('That disclosure is not on the open chart.');
 }
 
 $active = $_GET['active'] ?? '';
@@ -89,6 +98,9 @@ $active = $_GET['active'] ?? '';
 <div class="container mt-3">
     <div class="row">
         <div class="col-12">
+            <?php if ($disclosureNotice !== '') { ?>
+                <p class="text-danger"><?php echo text($disclosureNotice); ?></p>
+            <?php } ?>
             <h2 class="title">
                 <?php echo xlt('Disclosures'); ?>
                 <?php echo xlt('for'); ?>&nbsp;
