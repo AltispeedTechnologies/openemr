@@ -41,9 +41,12 @@ return [
 
     AuditLoggerInterface::class => EventAuditLogger::class,
     EventAuditLogger::class => function (TC $c): EventAuditLogger {
-        $globals = \OpenEMR\Core\OEGlobalsBag::getInstance();
-        $sqlWriteFailOpen = $globals->has('audit_log_on_failure')
-            && $globals->getString('audit_log_on_failure') === 'open';
+        $sqlWriteFailOpen = $c->getString('AUDIT_LOG_ON_FAILURE') === 'open';
+        if (!$sqlWriteFailOpen) {
+            $globals = \OpenEMR\Core\OEGlobalsBag::getInstance();
+            $sqlWriteFailOpen = $globals->has('audit_log_on_failure')
+                && $globals->getString('audit_log_on_failure') === 'open';
+        }
 
         return new EventAuditLogger(
             sink: $c->get(Audit\SinkInterface::class),
@@ -74,11 +77,7 @@ return [
         $sinks = [];
         $auditConn = $c->get(ConnectionManager::class)
             ->get(ConnectionType::NonAudited);
-        $sinks[] = new Audit\LogTablesSink(
-            conn: $auditConn,
-            failOpen: false,
-            logger: $c->get(\Psr\Log\LoggerInterface::class),
-        );
+        $sinks[] = new Audit\LogTablesSink(conn: $auditConn);
         if ($c->getBool('ATNA_ENABLED')) {
             $sinks[] = $c->get(Audit\AtnaSink::class);
         }
@@ -105,6 +104,7 @@ return [
     'AUDIT_HTTP_REQUESTS' => env('AUDIT_HTTP_REQUESTS', 'true')->asBool(),
     'AUDIT_EVENT_TYPES' => env('AUDIT_EVENT_TYPES', 'patient-record,scheduling,order,lab-order,lab-results,security-administration,other'),
     'AUDIT_BREAKGLASS_ACTIVITY' => env('AUDIT_BREAKGLASS_ACTIVITY', 'true')->asBool(),
+    'AUDIT_LOG_ON_FAILURE' => env('AUDIT_LOG_ON_FAILURE', 'closed'),
 
 
     'ATNA_ENABLED' => env('ATNA_ENABLED', 'false')->asBool(),
