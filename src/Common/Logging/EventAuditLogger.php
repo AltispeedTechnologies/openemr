@@ -513,16 +513,10 @@ class EventAuditLogger implements AuditLoggerInterface
             }
         }
 
-        $comments = AuditBindRedactor::comment(
-            $statement,
-            is_array($binds) ? $binds : [],
-            ServiceContainer::getCrypto(),
-            ServiceContainer::getLogger(),
-        );
-
         /* Determine the audit event based on the database tables */
         $eventCategory = EventCategory::Other;
         $category = "other";
+        $matchedTable = '';
 
         /* When searching for table names, truncate the SQL statement,
          * removing any WHERE, SET, or VALUE clauses.
@@ -555,19 +549,30 @@ class EventAuditLogger implements AuditLoggerInterface
         foreach (self::LOG_TABLES as $table => $eventCategoryMatch) {
             if (str_contains($truncated_sql, $table)) {
                 $eventCategory = $eventCategoryMatch;
-                $category = $this->eventCategoryFinder($comments, $eventCategory->value, $table);
+                $matchedTable = $table;
                 break;
             } elseif (str_contains($truncated_sql, "form_")) {
                 $eventCategory = EventCategory::PatientRecord;
-                $category = $this->eventCategoryFinder($comments, $eventCategory->value, $table);
+                $matchedTable = $table;
                 break;
             }
         }
 
-        // Now that we know _what_ to log, check _if_ it should be logged
+        // Now that we know _what_ to log, check _if_ it should be logged before
+        // running SQL tokenization or crypto initialization.
         $user = (string) ($this->session->get('authUser') ?? '');
         if (!$this->shouldLogSqlEvent($user, $querytype, $eventCategory)) {
             return;
+        }
+
+        $comments = AuditBindRedactor::comment(
+            $statement,
+            is_array($binds) ? $binds : [],
+            ServiceContainer::getCrypto(),
+            ServiceContainer::getLogger(),
+        );
+        if ($matchedTable !== '') {
+            $category = $this->eventCategoryFinder($comments, $eventCategory->value, $matchedTable);
         }
 
         /* If the event is a patient-record, then note the patient id */
