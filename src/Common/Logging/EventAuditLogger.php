@@ -47,8 +47,7 @@ class EventAuditLogger implements AuditLoggerInterface
         $auditConn = DatabaseConnectionFactory::createDbal($opts, false);
 
         $sinks = [];
-        $failOpen = $bag->has('audit_log_on_failure')
-            && $bag->getString('audit_log_on_failure') === 'open';
+        $failOpen = self::sqlWriteFailOpenFromEnvironmentAndGlobal($bag);
         $sinks[] = new Audit\LogTablesSink(conn: $auditConn);
 
         $enableAtna = $bag->getBoolean('enable_atna_audit');
@@ -96,6 +95,33 @@ class EventAuditLogger implements AuditLoggerInterface
             sqlWriteFailOpen: $failOpen,
             failureLogger: ServiceContainer::getLogger(),
         );
+    }
+
+
+    /**
+     * One fail-open decision for the container logger and the legacy singleton.
+     * $_ENV is checked before getenv(), matching Firehed EnvReader, because
+     * Dotenv loads .env into $_ENV without putenv().
+     * A non-empty AUDIT_LOG_ON_FAILURE wins over the global: only "open" enables
+     * fail-open. An unset or empty environment value falls back to the global.
+     */
+    public static function sqlWriteFailOpenFromEnvironmentAndGlobal(OEGlobalsBag $bag): bool
+    {
+        $env = null;
+        if (array_key_exists('AUDIT_LOG_ON_FAILURE', $_ENV) && is_string($_ENV['AUDIT_LOG_ON_FAILURE'])) {
+            $env = $_ENV['AUDIT_LOG_ON_FAILURE'];
+        } else {
+            $fromGetenv = getenv('AUDIT_LOG_ON_FAILURE');
+            if (is_string($fromGetenv)) {
+                $env = $fromGetenv;
+            }
+        }
+        if ($env !== null && $env !== '') {
+            return $env === 'open';
+        }
+
+        return $bag->has('audit_log_on_failure')
+            && $bag->getString('audit_log_on_failure') === 'open';
     }
 
     public function __construct(
