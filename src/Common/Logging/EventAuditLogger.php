@@ -719,7 +719,18 @@ class EventAuditLogger implements AuditLoggerInterface
         if (!$dbh instanceof \mysqli) {
             return null;
         }
-        $info = $dbh->server_info;
+        // Reading server_info throws \Error when the mysqli handle is closed
+        // or not fully initialized. print_r() lists the debug properties
+        // without throwing, and omits server_info in those states.
+        $dump = print_r($dbh, true);
+        $marker = '[server_info] => ';
+        $start = strpos($dump, $marker);
+        if ($start === false) {
+            return null;
+        }
+        $start += strlen($marker);
+        $end = strpos($dump, chr(10), $start);
+        $info = trim($end === false ? substr($dump, $start) : substr($dump, $start, $end - $start));
         if ($info === '') {
             return null;
         }
