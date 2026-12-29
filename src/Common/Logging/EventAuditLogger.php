@@ -570,6 +570,15 @@ class EventAuditLogger implements AuditLoggerInterface
             return;
         }
 
+        $categorySource = $statement;
+        if (is_array($binds) && $binds !== []) {
+            $quoted = array_map(self::quoteBind(...), $binds);
+            $categorySource .= " (" . implode(",", $quoted) . ")";
+        }
+        if ($matchedTable !== '') {
+            $category = $this->eventCategoryFinder($categorySource, $eventCategory->value, $matchedTable);
+        }
+
         $comments = AuditBindRedactor::comment(
             $statement,
             is_array($binds) ? $binds : [],
@@ -578,9 +587,6 @@ class EventAuditLogger implements AuditLoggerInterface
                 : ServiceContainer::getCrypto(),
             ServiceContainer::getLogger(),
         );
-        if ($matchedTable !== '') {
-            $category = $this->eventCategoryFinder($comments, $eventCategory->value, $matchedTable);
-        }
 
         /* If the event is a patient-record, then note the patient id */
         $pid = 0;
@@ -893,5 +899,16 @@ class EventAuditLogger implements AuditLoggerInterface
         }
 
         return $event;
+    }
+
+    /**
+     * Quote a bound value for the audit comment. A value with no string form shows its type.
+     */
+    private static function quoteBind(mixed $value): string
+    {
+        $bindText = is_scalar($value) || $value === null || $value instanceof \Stringable
+            ? (string) $value
+            : get_debug_type($value);
+        return "'" . $bindText . "'";
     }
 }
