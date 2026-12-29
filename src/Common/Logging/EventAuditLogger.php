@@ -36,6 +36,21 @@ class EventAuditLogger implements AuditLoggerInterface
 {
     use SingletonTrait;
 
+    public static function chainKeyManager(string $site): Audit\AuditChainKeyManager
+    {
+        return new Audit\AuditChainKeyManager(
+            self::auditConnection($site),
+            $site,
+            ServiceContainer::getClock(),
+            ServiceContainer::getLogger(),
+        );
+    }
+
+    private static function auditConnection(string $site): \Doctrine\DBAL\Connection
+    {
+        return DatabaseConnectionFactory::createDbal(DatabaseConnectionOptions::forSite($site), false);
+    }
+
     protected static function createInstance(): static
     {
         $bag = OEGlobalsBag::getInstance();
@@ -53,11 +68,10 @@ class EventAuditLogger implements AuditLoggerInterface
 
             return $logger;
         }
-        $opts = DatabaseConnectionOptions::forSite($site);
         // IMPORTANT: this connection must be separate from the main application
         // connection. See notes in LogTablesSink and BreakglassChecker.
         // The connection opens on first use. A refused connection is handled by the sink.
-        $auditConn = DatabaseConnectionFactory::createDbal($opts, false);
+        $auditConn = self::auditConnection($site);
 
         $sinks = [];
         $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site);
