@@ -584,7 +584,9 @@ class EventAuditLogger implements AuditLoggerInterface
             is_array($binds) ? $binds : [],
             $this->auditConn instanceof Connection
                 ? ($this->auditCrypto ??= new AuditCrypto($this->auditConn))
-                : ServiceContainer::getCrypto(),
+                // Without a separate connection the value is redacted. The
+                // legacy crypto reads keys through the audited connection.
+                : null,
             ServiceContainer::getLogger(),
         );
 

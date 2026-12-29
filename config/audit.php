@@ -28,6 +28,7 @@ use OpenEMR\Common\Logging\{
 };
 use OpenEMR\Common\Logging\Audit\MultiSink;
 use Psr\Clock\ClockInterface;
+use Symfony\Component\HttpFoundation\Session\SessionInterface;
 
 use function Firehed\Container\env;
 
@@ -40,7 +41,16 @@ return [
     ),
 
     AuditLoggerInterface::class => EventAuditLogger::class,
-    EventAuditLogger::class,
+    // Key lookups for audit comments must use the non-audited connection,
+    // so reading or creating a key does not go back through this logger.
+    EventAuditLogger::class => fn (TC $c): EventAuditLogger => new EventAuditLogger(
+        sink: $c->get(Audit\SinkInterface::class),
+        session: $c->get(SessionInterface::class),
+        config: $c->get(AuditConfig::class),
+        breakglassChecker: $c->get(BreakglassCheckerInterface::class),
+        clock: $c->get(ClockInterface::class),
+        auditConn: $c->get(ConnectionManager::class)->get(ConnectionType::NonAudited),
+    ),
 
     AuditConfig::class => function (TC $c): AuditConfig {
         $enabledCategories = array_map(
