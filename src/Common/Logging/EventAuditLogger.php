@@ -545,7 +545,7 @@ class EventAuditLogger implements AuditLoggerInterface
             $masked_sql = self::maskOrdinaryComments($statement);
             $boundary_sql = substr($masked_sql, -strlen($truncated_sql));
             // Bound values follow the statement and stay as they are.
-            $category_sql = $masked_sql . substr($comments, strlen($statement));
+            $category_sql = substr($masked_sql, -strlen($prefixedWrite->statement)) . substr($comments, strlen($statement));
         }
         $truncated_sql = str_replace("\n", " ", $truncated_sql);
         $boundary_sql = str_replace("\n", " ", $boundary_sql);
@@ -659,7 +659,8 @@ class EventAuditLogger implements AuditLoggerInterface
                 }
             } elseif ($pair === '/*') {
                 $end = strpos($sql, '*/', $offset + 2);
-                if (($sql[$offset + 2] ?? '') === '!' || substr($sql, $offset + 2, 2) === 'M!') {
+                $executable = ($sql[$offset + 2] ?? '') === '!' || substr($sql, $offset + 2, 2) === 'M!';
+                if ($executable && self::serverExecutesComment($sql, $offset)) {
                     $offset = $end === false ? $length : $end + 2;
                     continue;
                 }
@@ -677,6 +678,79 @@ class EventAuditLogger implements AuditLoggerInterface
         }
         $parts[] = substr($sql, $kept);
         return implode('', $parts);
+    }
+
+
+    /**
+     * Whether the connected server runs the SQL inside this executable comment.
+     * MySQL ignores MariaDB executable comments. A version guard is ignored
+     * when the server is older than the version written after the marker.
+     */
+    private static function serverExecutesComment(string $sql, int $offset): bool
+    {
+        $server = self::connectedServer();
+        if ($server === null) {
+            return true;
+        }
+        [$flavor, $version] = $server;
+        $mariaComment = substr($sql, $offset + 2, 2) === 'M!';
+        if ($mariaComment && $flavor !== 'mariadb') {
+            return false;
+        }
+        $digitAt = $offset + ($mariaComment ? 4 : 3);
+        $digits = '';
+        while (isset($sql[$digitAt]) && ctype_digit($sql[$digitAt])) {
+            $digits .= $sql[$digitAt];
+            $digitAt++;
+        }
+        if ($digits === '') {
+            return true;
+        }
+
+        return $version >= (int) $digits;
+    }
+
+    /**
+     * @return array{string, int}|null flavor and version id, or null when unknown
+     */
+    private static function connectedServer(): ?array
+    {
+        $dbh = OEGlobalsBag::getInstance()->get('dbh');
+        if (!$dbh instanceof \mysqli) {
+            return null;
+        }
+        $info = $dbh->server_info;
+        if ($info === '') {
+            return null;
+        }
+        $flavor = stripos($info, 'mariadb') !== false ? 'mariadb' : 'mysql';
+        $versionText = $info;
+        if ($flavor === 'mariadb' && str_starts_with($info, '5.5.5-')) {
+            $versionText = substr($info, strlen('5.5.5-'));
+        }
+        $numbers = [];
+        foreach (explode('.', $versionText) as $piece) {
+            $digits = '';
+            $length = strlen($piece);
+            for ($i = 0; $i < $length; $i++) {
+                if (!ctype_digit($piece[$i])) {
+                    break;
+                }
+                $digits .= $piece[$i];
+            }
+            if ($digits === '') {
+                break;
+            }
+            $numbers[] = (int) $digits;
+            if (count($numbers) === 3) {
+                break;
+            }
+        }
+        if (count($numbers) < 3) {
+            return null;
+        }
+        $parts = $numbers;
+        return [$flavor, $parts[0] * 10000 + $parts[1] * 100 + $parts[2]];
     }
 
     /**
