@@ -539,10 +539,17 @@ class EventAuditLogger implements AuditLoggerInterface
         $truncated_sql = $prefixedWrite->statement ?? $statement;
         // Only writes this branch newly classifies skip comments when finding clause boundaries.
         // Statements that already start with a verb keep the previous truncation.
-        $boundary_sql = $prefixedWrite !== null ? self::maskOrdinaryComments($truncated_sql) : $truncated_sql;
+        $category_sql = $comments;
+        $boundary_sql = $truncated_sql;
+        if ($prefixedWrite !== null) {
+            $masked_sql = self::maskOrdinaryComments($statement);
+            $boundary_sql = substr($masked_sql, -strlen($truncated_sql));
+            // Bound values follow the statement and stay as they are.
+            $category_sql = $masked_sql . substr($comments, strlen($statement));
+        }
         $truncated_sql = str_replace("\n", " ", $truncated_sql);
         $boundary_sql = str_replace("\n", " ", $boundary_sql);
-        if ($querytype === "select") {
+        if ($querytype === "select" || ($prefixedWrite !== null && $querytype === "delete")) {
             $startwhere = stripos($boundary_sql, " where ");
             if ($startwhere > 0) {
                 $truncated_sql = substr($truncated_sql, 0, $startwhere);
@@ -572,11 +579,11 @@ class EventAuditLogger implements AuditLoggerInterface
         foreach (self::LOG_TABLES as $table => $eventCategoryMatch) {
             if (str_contains($match_sql, $table)) {
                 $eventCategory = $eventCategoryMatch;
-                $category = $this->eventCategoryFinder($comments, $eventCategory->value, $table);
+                $category = $this->eventCategoryFinder($category_sql, $eventCategory->value, $table);
                 break;
             } elseif (str_contains($match_sql, "form_")) {
                 $eventCategory = EventCategory::PatientRecord;
-                $category = $this->eventCategoryFinder($comments, $eventCategory->value, $table);
+                $category = $this->eventCategoryFinder($category_sql, $eventCategory->value, $table);
                 break;
             }
         }
@@ -603,13 +610,20 @@ class EventAuditLogger implements AuditLoggerInterface
     /**
      * Replaces SQL comments with spaces so clause-boundary searches ignore
      * parentheses and keywords inside those comments. Quoted text is left
-     * unchanged. The result has the same length.
+     * unchanged, and so is the SQL inside executable comments. The result
+     * has the same length.
      */
     private static function maskOrdinaryComments(string $sql): string
     {
         $length = strlen($sql);
         $offset = 0;
+        $kept = 0;
+        $parts = [];
         while ($offset < $length) {
+            $offset += strcspn($sql, "'\"`#-/", $offset);
+            if ($offset >= $length) {
+                break;
+            }
             $char = $sql[$offset];
             if (in_array($char, ["'", '"', '`'], true)) {
                 $quote = $char;
@@ -645,17 +659,24 @@ class EventAuditLogger implements AuditLoggerInterface
                 }
             } elseif ($pair === '/*') {
                 $end = strpos($sql, '*/', $offset + 2);
+                if (($sql[$offset + 2] ?? '') === '!' || substr($sql, $offset + 2, 2) === 'M!') {
+                    $offset = $end === false ? $length : $end + 2;
+                    continue;
+                }
                 $commentEnd = $end === false ? $length : $end + 2;
             }
 
             if ($commentEnd !== null) {
-                $sql = substr_replace($sql, str_repeat(' ', $commentEnd - $offset), $offset, $commentEnd - $offset);
+                $parts[] = substr($sql, $kept, $offset - $kept);
+                $parts[] = str_repeat(' ', $commentEnd - $offset);
                 $offset = $commentEnd;
+                $kept = $commentEnd;
                 continue;
             }
             $offset++;
         }
-        return $sql;
+        $parts[] = substr($sql, $kept);
+        return implode('', $parts);
     }
 
     /**
