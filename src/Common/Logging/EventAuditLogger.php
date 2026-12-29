@@ -537,16 +537,19 @@ class EventAuditLogger implements AuditLoggerInterface
          * removing any WHERE, SET, or VALUE clauses.
          */
         $truncated_sql = $prefixedWrite->statement ?? $statement;
+        // Mask comments before newlines become spaces, so a line comment still ends at its newline.
+        $boundary_sql = self::maskOrdinaryComments($truncated_sql);
         $truncated_sql = str_replace("\n", " ", $truncated_sql);
+        $boundary_sql = str_replace("\n", " ", $boundary_sql);
         if ($querytype === "select") {
-            $startwhere = stripos($truncated_sql, " where ");
+            $startwhere = stripos($boundary_sql, " where ");
             if ($startwhere > 0) {
                 $truncated_sql = substr($truncated_sql, 0, $startwhere);
             }
         } else {
-            $startparen = stripos($truncated_sql, "(");
-            $startset = stripos($truncated_sql, " set ");
-            $startvalues = stripos($truncated_sql, " values ");
+            $startparen = stripos($boundary_sql, "(");
+            $startset = stripos($boundary_sql, " set ");
+            $startvalues = stripos($boundary_sql, " values ");
 
             if ($startparen > 0) {
                 $truncated_sql = substr($truncated_sql, 0, $startparen);
@@ -590,6 +593,68 @@ class EventAuditLogger implements AuditLoggerInterface
         $group = $this->session->get('authProvider') ?? "";
         $success = (int)($outcome !== false);
         $this->recordLogItem($success, $event, $user, $group, $comments, $pid, $category);
+    }
+
+    /**
+     * Replaces ordinary SQL comments with spaces so clause-boundary searches
+     * ignore parentheses and keywords inside those comments. Quoted text and
+     * executable comments are left unchanged. The result has the same length.
+     */
+    private static function maskOrdinaryComments(string $sql): string
+    {
+        $length = strlen($sql);
+        $offset = 0;
+        while ($offset < $length) {
+            $char = $sql[$offset];
+            if (in_array($char, ["'", '"', '`'], true)) {
+                $quote = $char;
+                $offset++;
+                while ($offset < $length) {
+                    if ($sql[$offset] === '\\' && $quote !== '`') {
+                        $offset += 2;
+                        continue;
+                    }
+                    if ($sql[$offset] === $quote) {
+                        if (($sql[$offset + 1] ?? '') === $quote) {
+                            $offset += 2;
+                            continue;
+                        }
+                        $offset++;
+                        break;
+                    }
+                    $offset++;
+                }
+                continue;
+            }
+
+            $pair = substr($sql, $offset, 2);
+            $commentEnd = null;
+            if ($char === '#') {
+                $newline = strpos($sql, "\n", $offset);
+                $commentEnd = $newline === false ? $length : $newline;
+            } elseif ($pair === '--') {
+                $next = $sql[$offset + 2] ?? ' ';
+                if (ord($next) <= 0x20 || $next === "\x7f") {
+                    $newline = strpos($sql, "\n", $offset);
+                    $commentEnd = $newline === false ? $length : $newline;
+                }
+            } elseif ($pair === '/*') {
+                $marker = substr($sql, $offset + 2, 2);
+                $executable = str_starts_with($marker, '!') || $marker === 'M!';
+                if (!$executable) {
+                    $end = strpos($sql, '*/', $offset + 2);
+                    $commentEnd = $end === false ? $length : $end + 2;
+                }
+            }
+
+            if ($commentEnd !== null) {
+                $sql = substr_replace($sql, str_repeat(' ', $commentEnd - $offset), $offset, $commentEnd - $offset);
+                $offset = $commentEnd;
+                continue;
+            }
+            $offset++;
+        }
+        return $sql;
     }
 
     /**
