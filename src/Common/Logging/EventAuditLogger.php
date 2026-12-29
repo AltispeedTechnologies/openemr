@@ -56,23 +56,8 @@ class EventAuditLogger implements AuditLoggerInterface
         $opts = DatabaseConnectionOptions::forSite($site);
         // IMPORTANT: this connection must be separate from the main application
         // connection. See notes in LogTablesSink and BreakglassChecker.
-        // A database that is refusing connections must not replace the page.
-        try {
-            $auditConn = DatabaseConnectionFactory::createDbal($opts, false);
-            $auditConn->getNativeConnection();
-        } catch (\Doctrine\DBAL\Exception $failure) {
-            ServiceContainer::getLogger()->error('The audit database connection could not be opened', [
-                'exception' => $failure,
-            ]);
-
-            $logger = self::loggerWithoutAuditDatabase();
-            // self is not static when a subclass builds the logger.
-            if (!$logger instanceof static) {
-                throw new \LogicException('The audit logger could not be built');
-            }
-
-            return $logger;
-        }
+        // The connection opens on first use. A refused connection is handled by the sink.
+        $auditConn = DatabaseConnectionFactory::createDbal($opts, false);
 
         $sinks = [];
         $sinks[] = new Audit\LogTablesSink(conn: $auditConn, siteDir: $site);
@@ -93,7 +78,6 @@ class EventAuditLogger implements AuditLoggerInterface
         );
     }
 
-
     public function __construct(
         private readonly Audit\SinkInterface $sink,
         private readonly SessionInterface $session,
@@ -105,6 +89,8 @@ class EventAuditLogger implements AuditLoggerInterface
 
     /** @var ?positive-int */
     private ?int $requestPatientId = null;
+
+    private bool $breakglassUnavailable = false;
 
     /**
      * Attribute this request's patient-record SQL events to $pid instead of
@@ -119,9 +105,6 @@ class EventAuditLogger implements AuditLoggerInterface
     {
         if ($pid !== null && $pid < 1) {
             throw new \InvalidArgumentException('Patient id must be positive');
-        }
-        if ($pid === $this->requestPatientId) {
-            return;
         }
         $this->requestPatientId = $pid;
     }
@@ -141,7 +124,7 @@ class EventAuditLogger implements AuditLoggerInterface
         // except uncategorized reads above (this has been preserved across
         // refactors, not entirely clear if this was the originally intended
         // behavior)
-        if ($this->config->forceBreakglass && $this->breakglassChecker->isBreakglassUser($user)) {
+        if ($this->config->forceBreakglass && $this->isBreakglassUser($user)) {
             return true;
         }
 
@@ -590,6 +573,17 @@ class EventAuditLogger implements AuditLoggerInterface
     }
 
     /**
+     * Quote a bound value for the audit comment. A value with no string form shows its type.
+     */
+    private static function quoteBind(mixed $value): string
+    {
+        $text = is_scalar($value) || $value === null || $value instanceof \Stringable
+            ? (string) $value
+            : get_debug_type($value);
+        return "'" . $text . "'";
+    }
+
+    /**
      * The patient set for this request, else the session's open chart, else 0.
      */
     private function patientRecordPatientId(): int
@@ -607,30 +601,21 @@ class EventAuditLogger implements AuditLoggerInterface
         return 0;
     }
 
-    public function flushAuditWrites(): void
-    {
-        $this->flushSink();
-    }
-
     /**
-     * A sink that writes in record() has nothing to flush.
+     * When membership cannot be read, a signed-in user counts as break-glass.
      */
-    private function flushSink(bool $committedWrite = false): void
+    private function isBreakglassUser(string $user): bool
     {
-        if (!$this->sink instanceof Audit\BatchSink) {
-            return;
-        }
-        try {
-            $this->sink->flush();
-        } catch (\RuntimeException $failure) {
-            ServiceContainer::getLogger()->error('The audit log could not be written', [
-                'exceptionClass' => $failure::class,
-            ]);
-            $this->sink->reportUnwrittenCommitted($failure);
-            if ($committedWrite) {
-                throw $failure;
+        if (!$this->breakglassUnavailable) {
+            try {
+                return $this->breakglassChecker->isBreakglassUser($user);
+            } catch (\Doctrine\DBAL\Exception $failure) {
+                // Do not wait on a refused connection for every query of this request.
+                $this->breakglassUnavailable = $failure instanceof \Doctrine\DBAL\Exception\ConnectionException;
             }
         }
+
+        return (new Audit\UnavailableBreakglassChecker())->isBreakglassUser($user);
     }
 
     /**
@@ -900,7 +885,6 @@ class EventAuditLogger implements AuditLoggerInterface
         );
 
         $this->sink->record($auditEvent);
-        $this->flushSink($committedWrite);
     }
 
     /**
@@ -1015,16 +999,5 @@ class EventAuditLogger implements AuditLoggerInterface
         }
 
         return $event;
-    }
-
-    /**
-     * Quote a bound value for the audit comment. A value with no string form shows its type.
-     */
-    private static function quoteBind(mixed $value): string
-    {
-        $bindText = is_scalar($value) || $value === null || $value instanceof \Stringable
-            ? (string) $value
-            : get_debug_type($value);
-        return "'" . $bindText . "'";
     }
 }

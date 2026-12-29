@@ -55,7 +55,6 @@ return [
             enabledEventTypes: $enabledCategories,
         );
     },
-
     Audit\SinkInterface::class => Audit\MultiSink::class,
     Audit\MultiSink::class => function (TC $c): MultiSink {
         $sinks = [];
@@ -96,6 +95,7 @@ return [
     'AUDIT_HTTP_REQUESTS' => env('AUDIT_HTTP_REQUESTS', 'true')->asBool(),
     'AUDIT_EVENT_TYPES' => env('AUDIT_EVENT_TYPES', 'patient-record,scheduling,order,lab-order,lab-results,security-administration,other'),
     'AUDIT_BREAKGLASS_ACTIVITY' => env('AUDIT_BREAKGLASS_ACTIVITY', 'true')->asBool(),
+
 
     'ATNA_ENABLED' => env('ATNA_ENABLED', 'false')->asBool(),
     'ATNA_AUDIT_HOST' => env('ATNA_AUDIT_HOST'),
