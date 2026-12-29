@@ -195,6 +195,7 @@ class EventAuditLogger implements AuditLoggerInterface
         "transactions" => EventCategory::PatientRecord,
         "amendments" => EventCategory::PatientRecord,
         "amendments_history" => EventCategory::PatientRecord,
+        "extended_log" => EventCategory::PatientRecord,
         "facility" => EventCategory::SecurityAdministration,
         "pharmacies" => EventCategory::SecurityAdministration,
         "addresses" => EventCategory::SecurityAdministration,
