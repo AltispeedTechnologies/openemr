@@ -537,8 +537,9 @@ class EventAuditLogger implements AuditLoggerInterface
          * removing any WHERE, SET, or VALUE clauses.
          */
         $truncated_sql = $prefixedWrite->statement ?? $statement;
-        // Mask comments before newlines become spaces, so a line comment still ends at its newline.
-        $boundary_sql = self::maskOrdinaryComments($truncated_sql);
+        // Only writes this branch newly classifies skip comments when finding clause boundaries.
+        // Statements that already start with a verb keep the previous truncation.
+        $boundary_sql = $prefixedWrite !== null ? self::maskOrdinaryComments($truncated_sql) : $truncated_sql;
         $truncated_sql = str_replace("\n", " ", $truncated_sql);
         $boundary_sql = str_replace("\n", " ", $boundary_sql);
         if ($querytype === "select") {
@@ -564,12 +565,16 @@ class EventAuditLogger implements AuditLoggerInterface
             }
         }
 
+        $match_sql = $truncated_sql;
+        if ($prefixedWrite !== null) {
+            $match_sql = substr($boundary_sql, 0, strlen($truncated_sql));
+        }
         foreach (self::LOG_TABLES as $table => $eventCategoryMatch) {
-            if (str_contains($truncated_sql, $table)) {
+            if (str_contains($match_sql, $table)) {
                 $eventCategory = $eventCategoryMatch;
                 $category = $this->eventCategoryFinder($comments, $eventCategory->value, $table);
                 break;
-            } elseif (str_contains($truncated_sql, "form_")) {
+            } elseif (str_contains($match_sql, "form_")) {
                 $eventCategory = EventCategory::PatientRecord;
                 $category = $this->eventCategoryFinder($comments, $eventCategory->value, $table);
                 break;
@@ -596,9 +601,9 @@ class EventAuditLogger implements AuditLoggerInterface
     }
 
     /**
-     * Replaces ordinary SQL comments with spaces so clause-boundary searches
-     * ignore parentheses and keywords inside those comments. Quoted text and
-     * executable comments are left unchanged. The result has the same length.
+     * Replaces SQL comments with spaces so clause-boundary searches ignore
+     * parentheses and keywords inside those comments. Quoted text is left
+     * unchanged. The result has the same length.
      */
     private static function maskOrdinaryComments(string $sql): string
     {
@@ -640,11 +645,8 @@ class EventAuditLogger implements AuditLoggerInterface
                 }
             } elseif ($pair === '/*') {
                 $marker = substr($sql, $offset + 2, 2);
-                $executable = str_starts_with($marker, '!') || $marker === 'M!';
-                if (!$executable) {
-                    $end = strpos($sql, '*/', $offset + 2);
-                    $commentEnd = $end === false ? $length : $end + 2;
-                }
+                $end = strpos($sql, '*/', $offset + 2);
+                $commentEnd = $end === false ? $length : $end + 2;
             }
 
             if ($commentEnd !== null) {
