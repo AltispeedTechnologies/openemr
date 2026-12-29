@@ -644,7 +644,6 @@ class EventAuditLogger implements AuditLoggerInterface
                     $commentEnd = $newline === false ? $length : $newline;
                 }
             } elseif ($pair === '/*') {
-                $marker = substr($sql, $offset + 2, 2);
                 $end = strpos($sql, '*/', $offset + 2);
                 $commentEnd = $end === false ? $length : $end + 2;
             }
