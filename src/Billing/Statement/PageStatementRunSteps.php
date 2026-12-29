@@ -51,13 +51,16 @@ final readonly class PageStatementRunSteps implements StatementRunSteps
         return ($this->buildStatement)($stmt);
     }
 
-    public function saveDocument(int $pid, string $statement): void
+    public function saveDocument(int $pid, string $statement, bool $screenCopy = false): ?int
     {
         $category = QueryUtils::querySingleRow('SELECT id FROM categories WHERE name = ?', ['Invoices']);
         $categoryId = is_array($category) && is_numeric($category['id'] ?? null) ? (int) $category['id'] : 0;
         // The batch is HTML or text; with HTML statements the document is its PDF.
         if ($this->htmlStatements) {
-            $pdf = new Mpdf(Config_Mpdf::getConfigMpdf());
+            $statement = StatementEnvelopeDocuments::forOnePatient($statement);
+            // An email is the stock layout. Zero window margins would pin that page to the paper edge.
+            $config = $screenCopy ? Config_Mpdf::getConfigMpdf() : StatementEnvelopeDocuments::pdfConfig();
+            $pdf = new Mpdf($config);
             if ($this->rightToLeft) {
                 $pdf->SetDirectionality('rtl');
             }
@@ -65,18 +68,22 @@ final readonly class PageStatementRunSteps implements StatementRunSteps
             $pdfContent = $pdf->Output('', 'S');
             $statement = is_string($pdfContent) ? $pdfContent : '';
         }
-        (new \Document())->createDocument(
+        $document = new \Document();
+        $document->createDocument(
             (string) $pid,
             $categoryId,
             'Invoice-' . date('Y-m-d-H:i:s') . ($this->htmlStatements ? '.pdf' : '.txt'),
             $this->htmlStatements ? 'pdf' : 'text/plain',
             $statement
         );
+        // createDocument() returns '' on success and an error message otherwise; the id is the real signal.
+        $id = $document->get_id();
+        return is_numeric($id) && (int) $id > 0 ? (int) $id : null;
     }
 
     public function email(int $pid, string $statement): void
     {
-        $this->emailer->send($pid, $statement);
+        $this->emailer->send($pid, StatementEnvelopeDocuments::forOnePatient($statement));
     }
 
     public function isPortalAuthorized(int $pid): bool

@@ -16,10 +16,12 @@ declare(strict_types=1);
 
 namespace OpenEMR\Tests\Isolated\Common\Logging;
 
+use Doctrine\DBAL\Exception\InvalidArgumentException;
 use Lcobucci\Clock\FrozenClock;
 use OpenEMR\Common\Logging\Audit\Event;
 use OpenEMR\Common\Logging\Audit\SinkInterface;
 use OpenEMR\Common\Logging\AuditConfig;
+use OpenEMR\Common\Logging\AuditQueryDetail;
 use OpenEMR\Common\Logging\BreakglassCheckerInterface;
 use OpenEMR\Common\Logging\EventAuditLogger;
 use OpenEMR\Common\Logging\EventCategory;
@@ -27,9 +29,10 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Clock\ClockInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Session\SessionInterface;
 
-class EventAuditLoggerTest extends TestCase
+final class EventAuditLoggerTest extends TestCase
 {
     private SessionInterface&MockObject $session;
     private AuditConfig $config;
@@ -378,6 +381,20 @@ class EventAuditLoggerTest extends TestCase
         self::assertSame(0, $events[0]->patientId);
     }
 
+    public function testSqlEventCommentQuotesEachBind(): void
+    {
+        $events = [];
+        $logger = $this->patientRecordLogger($events, '7');
+
+        $logger->auditSQLEvent('UPDATE users SET active = ? WHERE id = ? AND note = ?', true, [1, null, ['x']]);
+
+        self::assertCount(1, $events);
+        self::assertSame(
+            base64_encode("UPDATE users SET active = ? WHERE id = ? AND note = ? ('1','','array')"),
+            $events[0]->comments,
+        );
+    }
+
     #[DataProvider('unusableSessionPidProvider')]
     public function testPatientRecordEventRecordsZeroWithoutUsableSessionPatient(mixed $sessionPid): void
     {
@@ -432,12 +449,20 @@ class EventAuditLoggerTest extends TestCase
      * A logger with patient-record and security-administration events on that
      * appends every recorded event to $events.
      *
+     * Statement detail is required. The branch default summarizes selects and
+     * would leave these assertions with an empty event list.
+     *
      * @param list<Event> $events
      */
     private function patientRecordLogger(array &$events, mixed $sessionPid): EventAuditLogger
     {
         $this->session->method('get')->willReturnCallback(
-            fn (string $name): mixed => $name === 'pid' ? $sessionPid : null
+            fn (string $name): mixed => match ($name) {
+                'pid' => $sessionPid,
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                default => null,
+            }
         );
         $sink = $this->createMock(SinkInterface::class);
         $sink->method('record')->willReturnCallback(
@@ -455,9 +480,1200 @@ class EventAuditLoggerTest extends TestCase
                 queryEvents: true,
                 httpRequestEvents: false,
                 enabledEventTypes: [EventCategory::PatientRecord, EventCategory::SecurityAdministration],
+                queryDetail: AuditQueryDetail::Statement,
             ),
             breakglassChecker: $this->breakglassChecker,
             clock: $this->clock,
         );
     }
+
+    public function testRequestModeRecordsOneSummaryForSeveralSelects(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true, [4]);
+        $logger->auditSQLEvent('SELECT id FROM forms WHERE pid = ?', true, [4]);
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        self::assertSame(4, $captured[0]->patientId);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('selects=2', $comments);
+        self::assertStringContainsString('tables=patient_data,forms', $comments);
+        self::assertStringNotContainsString('pid = ?', $comments);
+    }
+
+    public function testRequestModeFlushesWhenTheAttributedPatientChanges(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->exactly(2))
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->setRequestPatientId(4);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true, [4]);
+        $logger->setRequestPatientId(9);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true, [9]);
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(2, $captured);
+        self::assertSame(4, $captured[0]->patientId);
+        self::assertSame(9, $captured[1]->patientId);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        self::assertSame('patient-record-select', $captured[1]->event);
+    }
+
+    public function testStatementModeStillRecordsEachSelect(): void
+    {
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->exactly(2))->method('record');
+
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Statement, false);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true, [4]);
+        $logger->auditSQLEvent('SELECT id FROM forms WHERE pid = ?', true, [4]);
+    }
+
+    public function testBreakglassKeepsARowPerSelect(): void
+    {
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->exactly(2))->method('record');
+
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                default => null,
+            });
+        $this->breakglassChecker->method('isBreakglassUser')->willReturn(true);
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, true);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true);
+        $logger->auditSQLEvent('SELECT id FROM forms WHERE pid = ?', true);
+    }
+
+    public function testAChangeFlushesTheSelectSummaryFirst(): void
+    {
+        $events = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->exactly(2))
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$events): void {
+                $events[] = $event->event;
+            });
+
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true);
+        $logger->auditSQLEvent('UPDATE patient_data SET fname = ? WHERE pid = ?', true, ['A', 4]);
+
+        self::assertSame(['patient-record-select', 'patient-record-update'], $events);
+    }
+
+    /**
+     * @param list<EventCategory> $types
+     */
+    private function loggerWith(
+        SinkInterface&MockObject $sink,
+        AuditQueryDetail $detail,
+        bool $forceBreakglass,
+        array $types = [EventCategory::PatientRecord],
+    ): EventAuditLogger {
+        return new EventAuditLogger(
+            sink: $sink,
+            session: $this->session,
+            config: new AuditConfig(
+                enabled: true,
+                forceBreakglass: $forceBreakglass,
+                queryEvents: true,
+                httpRequestEvents: false,
+                enabledEventTypes: $types,
+                queryDetail: $detail,
+            ),
+            breakglassChecker: $this->breakglassChecker,
+            clock: $this->clock,
+        );
+    }
+
+    public function testRequestModeNamesVitalsAndAMedicationList(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent("SELECT id FROM lists WHERE type = 'medication' AND pid = 4", true);
+        $logger->auditSQLEvent('SELECT id FROM form_vitals WHERE pid = 4', true);
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame(4, $captured[0]->patientId);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=lists,form_vitals', $comments);
+        self::assertStringContainsString('data=Medication,Vitals', $comments);
+    }
+
+    public function testAJoinedPrescriptionReadKeepsThePrescription(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = new EventAuditLogger(
+            sink: $sink,
+            session: $this->session,
+            config: new AuditConfig(
+                enabled: true,
+                forceBreakglass: false,
+                queryEvents: true,
+                httpRequestEvents: false,
+                enabledEventTypes: [EventCategory::Order],
+                queryDetail: AuditQueryDetail::Request,
+            ),
+            breakglassChecker: $this->breakglassChecker,
+            clock: $this->clock,
+        );
+        $logger->auditSQLEvent(
+            'SELECT id FROM prescriptions JOIN form_echo ON form_echo.pid = prescriptions.patient_id',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('order-select', $captured[0]->event);
+        self::assertNull($captured[0]->patientId);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=prescriptions,form_echo', $comments);
+        self::assertSame('order-select', $captured[0]->event);
+    }
+
+    public function testAnUnknownFormTableIsStillNamed(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('SELECT id FROM form_echo WHERE pid = 4', true);
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=form_echo', $comments);
+        self::assertStringContainsString('data=Encounter Form', $comments);
+    }
+
+    /**
+     * A form table after FROM stays a patient record when users is joined.
+     */
+    public function testAFormReadJoinedToUsersStaysOnThePatient(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT id FROM form_echo JOIN users ON users.id = 1 WHERE pid = 4',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=form_echo,users', $comments);
+    }
+
+    /**
+     * A users row joined to a chart is the chart read, not security administration.
+     */
+    public function testAUsersReadJoinedToAPatientStaysOnThePatient(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT u.id FROM users JOIN patient_data ON patient_data.providerID = users.id WHERE patient_data.pid = 4',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        self::assertSame(4, $captured[0]->patientId);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=patient_data,users', $comments);
+    }
+
+    /**
+     * A comma join is still a join. FROM users, patient_data is the chart.
+     */
+    public function testAUsersCommaJoinToAPatientStaysOnThePatient(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT u.id FROM users u, patient_data WHERE patient_data.providerID = u.id AND patient_data.pid = 4',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        self::assertSame(4, $captured[0]->patientId);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=patient_data,users', $comments);
+    }
+
+    /**
+     * A column named in the select list is not a joined table.
+     */
+    public function testANestedFromStaysOnTheOuterPatient(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT p.*, (SELECT username FROM users LIMIT 1) AS provider_name FROM patient_data p',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=patient_data,users', $comments);
+    }
+
+    public function testAUnionReadOfTheChartIsNotDropped(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT id FROM users UNION SELECT pid FROM patient_data',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+    }
+
+    public function testASelectListSubqueryOfTheChartIsNotDropped(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT id, (SELECT pid FROM patient_data LIMIT 1) AS pid FROM users',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+    }
+
+    public function testAJoinedReadNamesEveryOuterTable(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT p.* FROM patient_data p JOIN insurance_data i ON i.pid = p.pid',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=patient_data,insurance_data', $comments);
+    }
+
+    public function testRecordLogItemWritesTheSelectSummaryFirst(): void
+    {
+        $events = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->exactly(2))
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$events): void {
+                $events[] = $event->event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('SELECT id FROM patient_data WHERE pid = ?', true);
+        $logger->recordLogItem(1, 'api', 'drwho', 'default', 'api', 4, 'other');
+
+        self::assertSame(['patient-record-select', 'api'], $events);
+    }
+
+    public function testASelectListNameIsNotAJoinedTable(): void
+    {
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->never())->method('record');
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT id, patient_data.fname FROM users WHERE username = ?',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+    }
+
+    public function testAJoinInsideACommentIsNotAPrescription(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith(
+            $sink,
+            AuditQueryDetail::Request,
+            false,
+            [EventCategory::PatientRecord, EventCategory::Order, EventCategory::SecurityAdministration],
+        );
+        $logger->auditSQLEvent('SELECT id FROM users /* JOIN prescriptions */', true);
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('security-administration-select', $captured[0]->event);
+        self::assertStringNotContainsString('prescriptions', $captured[0]->comments);
+    }
+
+    /**
+     * A real prescription join is an order read. A comment is not.
+     */
+    public function testARealPrescriptionJoinIsAnOrderRead(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith(
+            $sink,
+            AuditQueryDetail::Request,
+            false,
+            [EventCategory::PatientRecord, EventCategory::Order],
+        );
+        $logger->auditSQLEvent(
+            'SELECT id FROM users u JOIN prescriptions p ON p.provider_id = u.id',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('order-select', $captured[0]->event);
+    }
+
+    public function testAChainColumnNameDoesNotSkipAPatientRead(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('SELECT fname AS log_chain_anchor FROM patient_data WHERE pid = 4', true);
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+    }
+
+    /**
+     * A users row joined only to another security table stays security administration.
+     */
+    public function testAUsersReadJoinedToSecurityStaysSecurity(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith(
+            $sink,
+            AuditQueryDetail::Request,
+            false,
+            [EventCategory::SecurityAdministration],
+        );
+        $logger->auditSQLEvent(
+            'SELECT id FROM users JOIN gacl_aro ON gacl_aro.value = users.username',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('security-administration-select', $captured[0]->event);
+    }
+
+    public function testAPrescriptionReadDoesNotUseTheOpenChart(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = new EventAuditLogger(
+            sink: $sink,
+            session: $this->session,
+            config: new AuditConfig(
+                enabled: true,
+                forceBreakglass: false,
+                queryEvents: true,
+                httpRequestEvents: false,
+                enabledEventTypes: [EventCategory::Order],
+                queryDetail: AuditQueryDetail::Request,
+            ),
+            breakglassChecker: $this->breakglassChecker,
+            clock: $this->clock,
+        );
+        $logger->auditSQLEvent('SELECT id, drug FROM prescriptions WHERE patient_id = 4', true);
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('order-select', $captured[0]->event);
+        self::assertNull($captured[0]->patientId);
+    }
+
+    /**
+     * A database-qualified chart table is still the chart.
+     */
+    public function testAQualifiedPatientTableStaysOnThePatient(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT u.id FROM users JOIN `openemr` . `patient_data` ON patient_data.providerID = users.id',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('patient-record-select', $captured[0]->event);
+        self::assertSame(4, $captured[0]->patientId);
+    }
+
+    /**
+     * A prescription change keeps its own patient. The open chart is for reads.
+     */
+    public function testAPrescriptionWriteDoesNotUseTheOpenChart(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = new EventAuditLogger(
+            sink: $sink,
+            session: $this->session,
+            config: new AuditConfig(
+                enabled: true,
+                forceBreakglass: false,
+                queryEvents: true,
+                httpRequestEvents: false,
+                enabledEventTypes: [EventCategory::Order],
+                queryDetail: AuditQueryDetail::Statement,
+            ),
+            breakglassChecker: $this->breakglassChecker,
+            clock: $this->clock,
+        );
+        $logger->auditSQLEvent('UPDATE prescriptions SET drug = \'x\' WHERE patient_id = 9', true);
+
+        self::assertSame('order-update', $captured[0]->event);
+        self::assertSame(0, $captured[0]->patientId);
+    }
+
+    /**
+     * A comment before a write does not turn the write into a select summary.
+     */
+    public function testACommentedWriteIsNotASelectSummary(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('/* note */ UPDATE patient_data SET fname = \'a\' WHERE pid = 9', true);
+
+        self::assertSame('patient-record-update', $captured[0]->event);
+    }
+
+    /**
+     * ALTER is a schema change, not a chart read held until shutdown.
+     */
+    public function testAnAlterOfTheChartIsNotASelect(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('ALTER TABLE patient_data ADD COLUMN middle varchar(255)', true);
+
+        self::assertSame('patient-record-alter', $captured[0]->event);
+    }
+
+    /**
+     * A comment before ALTER is still a schema change, not a chart read.
+     */
+    public function testACommentedAlterOfTheChartIsNotASelect(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('/* maintenance */ ALTER TABLE patient_data ADD COLUMN middle varchar(255)', true);
+
+        self::assertSame('patient-record-alter', $captured[0]->event);
+    }
+
+    /**
+     * A committed write stays saved when the audit insert fails.
+     */
+    public function testCommittedEventLogsTheAuditFailureAndReturns(): void
+    {
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willThrowException(new InvalidArgumentException('insert failed'));
+        $failure = $this->createMock(LoggerInterface::class);
+        $failure->expects($this->once())->method('error')->with(
+            'Committed audit write failed',
+            self::callback(static function (array $context): bool {
+                return ($context['event'] ?? null) === 'update'
+                    && ($context['user'] ?? null) === 'drwho'
+                    && ($context['group'] ?? null) === 'default'
+                    && ($context['success'] ?? null) === 1
+                    && ($context['comments'] ?? null) === 'saved row'
+                    && ($context['exception'] ?? null) instanceof InvalidArgumentException;
+            }),
+        );
+        $logger = new EventAuditLogger(
+            sink: $sink,
+            session: $this->session,
+            config: $this->config,
+            breakglassChecker: $this->breakglassChecker,
+            clock: $this->clock,
+            failureLogger: $failure,
+        );
+
+        $logger->newCommittedEvent('update', 'drwho', 'default', 1, 'saved row');
+    }
+
+    /**
+     * A WITH clause that updates is the update, not a select summary.
+     */
+    public function testACommonTableExpressionUpdateIsNotASelectSummary(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'WITH chosen AS (SELECT 9 AS pid) UPDATE patient_data SET fname = \'a\' WHERE pid = (SELECT pid FROM chosen)',
+            true,
+        );
+
+        self::assertSame('patient-record-update', $captured[0]->event);
+    }
+
+
+    public function testACommonTableExpressionReadKeepsTheChart(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'WITH chart AS (SELECT pid FROM patient_data) SELECT pid FROM chart',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertCount(1, $captured);
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=patient_data', $comments);
+    }
+
+    /**
+     * A chart read that also joins audit metadata is still the chart.
+     */
+    public function testAChartReadJoinedToTheChainIsNotDropped(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT patient_data.pid FROM patient_data JOIN log_comment_encrypt ON log_comment_encrypt.log_id = 1',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('patient-record-select', $captured[0]->event);
+    }
+
+    /**
+     * Updating the chart stays on the chart when the statement also joins users.
+     */
+    public function testAnUpdateOfTheChartJoinedToUsersStaysOnThePatient(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'UPDATE patient_data p JOIN users u ON u.id = p.providerID SET p.providerID = 1 WHERE p.pid = 9',
+            true,
+        );
+
+        self::assertSame('patient-record-update', $captured[0]->event);
+    }
+
+    /**
+     * Updating a user stays a security write even when the chart is joined.
+     */
+    public function testAnUpdateOfUsersJoinedToTheChartIsNotAPatientWrite(): void
+    {
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->never())->method('record');
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'UPDATE users u JOIN patient_data p ON p.providerID = u.id SET u.username = \'x\' WHERE p.pid = 9',
+            true,
+        );
+    }
+
+    /**
+     * A line comment ends at the newline, so the join is still a read.
+     */
+    public function testALineCommentDoesNotHideTheNextJoin(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            "SELECT p.* FROM patient_data p -- chart\nJOIN insurance_data i ON i.pid = p.pid",
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=patient_data,insurance_data', $comments);
+    }
+
+    /**
+     * A WHERE subquery is part of the summary. The category stays on the outer table.
+     */
+    public function testAWhereSubqueryIsNamedWithoutReplacingTheCategory(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT * FROM lists WHERE pid IN (SELECT pid FROM form_encounter WHERE pid = 1)',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('patient-record-select', $captured[0]->event);
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('tables=lists,form_encounter', $comments);
+    }
+
+    /**
+     * SET names the chart, even when users is the first joined table.
+     */
+    public function testAnUpdateAssignsTheChartWhenUsersIsJoinedFirst(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            "UPDATE users u JOIN patient_data p ON p.providerID = u.id SET p.fname = 'a' WHERE p.pid = 9",
+            true,
+        );
+
+        self::assertSame('patient-record-update', $captured[0]->event);
+    }
+
+    /**
+     * An unrecognized statement is its own row. It is not held until shutdown.
+     */
+    public function testAnUnrecognizedStatementIsNotASelectSummary(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent('OPTIMIZE TABLE form_vitals', true);
+
+        $comments = base64_decode($captured[0]->comments, true);
+        self::assertIsString($comments);
+        self::assertStringContainsString('OPTIMIZE TABLE form_vitals', $comments);
+        self::assertStringNotContainsString('user action', $comments);
+    }
+
+    public function testAChainReadWithAPatientSubqueryIsNotDropped(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            'SELECT (SELECT fname FROM patient_data WHERE pid = 9) AS name, chain FROM log_chain_anchor',
+            true,
+        );
+        $logger->flushPendingQuerySummary();
+
+        self::assertSame('patient-record-select', $captured[0]->event);
+    }
+
+    public function testAnUpdateOfThePatientThroughAUsersJoinIsRecorded(): void
+    {
+        $captured = [];
+        $sink = $this->createMock(SinkInterface::class);
+        $sink->expects($this->once())
+            ->method('record')
+            ->willReturnCallback(function (Event $event) use (&$captured): void {
+                $captured[] = $event;
+            });
+        $this->session->method('get')
+            ->willReturnCallback(fn (string $key): ?string => match ($key) {
+                'authUser' => 'drwho',
+                'authProvider' => 'default',
+                'pid' => '4',
+                default => null,
+            });
+
+        $logger = $this->loggerWith($sink, AuditQueryDetail::Request, false);
+        $logger->auditSQLEvent(
+            "UPDATE users u JOIN patient_data p ON p.providerID = u.id SET p.fname = 'x' WHERE p.pid = 9",
+            true,
+        );
+
+        self::assertSame('patient-record-update', $captured[0]->event);
+    }
+
+
 }

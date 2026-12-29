@@ -46,6 +46,8 @@ final readonly class StatementPageServices
         mixed $batchFile,
         mixed $pdfFile,
         string $today,
+        string $batchDownloadName = '',
+        string $pdfDownloadName = '',
     ): self {
         if (!is_string($batchFile) || $batchFile === '') {
             throw new \RuntimeException('$STMT_TEMP_FILE must be set by statement.inc.php');
@@ -65,7 +67,9 @@ final readonly class StatementPageServices
             is_string($pdfFile) ? $pdfFile : '',
             defined('OPENEMR_PRINT_COMMAND') ? OPENEMR_PRINT_COMMAND : '',
             $today,
-            function_exists('sendMail') ? sendMail(...) : null
+            function_exists('sendMail') ? sendMail(...) : null,
+            $batchDownloadName,
+            $pdfDownloadName,
         );
     }
 
@@ -87,6 +91,8 @@ final readonly class StatementPageServices
         string $printCommand,
         string $today,
         ?\Closure $sendMail,
+        string $batchDownloadName = '',
+        string $pdfDownloadName = '',
     ): self {
         $portal = new StatementPortal(
             $globals->getBoolean('portal_onsite_two_enable'),
@@ -98,7 +104,7 @@ final readonly class StatementPageServices
         $htmlStatements = $globals->getString('statement_appearance') === '1';
         $rightToLeft = $session->get('language_direction') === 'rtl';
         $steps = new PageStatementRunSteps($buildStatement, $email, $portal, $htmlStatements, $rightToLeft, $today);
-        $output = new StatementFileOutput($pdfFile, $globals->getString('temporary_files_dir'), $htmlStatements, $rightToLeft, $printCommand, $logger);
+        $output = new StatementFileOutput($pdfFile, $globals->getString('temporary_files_dir'), $htmlStatements, $rightToLeft, $printCommand, $logger, $batchDownloadName, $pdfDownloadName);
         return new self(
             $portal,
             $email,
