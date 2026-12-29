@@ -16,6 +16,7 @@
 
 namespace OpenEMR\Common\Logging;
 
+use Doctrine\DBAL\Connection;
 use OpenEMR\BC\{
     DatabaseConnectionFactory,
     DatabaseConnectionOptions,
@@ -90,6 +91,7 @@ class EventAuditLogger implements AuditLoggerInterface
             config: $auditConfig,
             breakglassChecker: new BreakglassChecker($auditConn),
             clock: ServiceContainer::getClock(),
+            auditConn: $auditConn,
         );
     }
 
@@ -99,11 +101,14 @@ class EventAuditLogger implements AuditLoggerInterface
         private readonly AuditConfig $config,
         private readonly BreakglassCheckerInterface $breakglassChecker,
         private readonly ClockInterface $clock,
+        private readonly ?Connection $auditConn = null,
     ) {
     }
 
     /** @var ?positive-int */
     private ?int $requestPatientId = null;
+
+    private ?AuditCrypto $auditCrypto = null;
 
     /**
      * Attribute this request's patient-record SQL events to $pid instead of
@@ -568,7 +573,9 @@ class EventAuditLogger implements AuditLoggerInterface
         $comments = AuditBindRedactor::comment(
             $statement,
             is_array($binds) ? $binds : [],
-            ServiceContainer::getCrypto(),
+            $this->auditConn instanceof Connection
+                ? ($this->auditCrypto ??= new AuditCrypto($this->auditConn))
+                : ServiceContainer::getCrypto(),
             ServiceContainer::getLogger(),
         );
         if ($matchedTable !== '') {
