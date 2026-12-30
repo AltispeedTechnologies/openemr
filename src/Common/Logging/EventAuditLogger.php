@@ -613,13 +613,6 @@ class EventAuditLogger implements AuditLoggerInterface
     }
 
     /**
-     * Replaces SQL comments with spaces so clause-boundary searches ignore
-     * parentheses and keywords inside those comments. Quoted text is left
-     * unchanged, and so is the SQL inside executable comments. The result
-     * has the same length.
-     */
-
-    /**
      * Count ? placeholders outside quotes. Used only to drop bound values
      * that belong to a leading WITH clause or comment before the write verb.
      */
@@ -667,10 +660,15 @@ class EventAuditLogger implements AuditLoggerInterface
      */
     private static function bindSuffixFromVerb(string $suffix, int $skip, mixed $binds): string
     {
-        if ($skip <= 0 || !is_array($binds) || $binds === [] || !array_is_list($binds)) {
+        if ($skip <= 0 || !is_array($binds) || $binds === []) {
             return $suffix;
         }
-        $kept = array_slice($binds, $skip);
+        $keys = array_keys($binds);
+        $positional = array_is_list($binds) || $keys === range(1, count($binds));
+        if (!$positional) {
+            return $suffix;
+        }
+        $kept = array_slice(array_values($binds), $skip);
         if ($kept === []) {
             return '';
         }
@@ -678,6 +676,13 @@ class EventAuditLogger implements AuditLoggerInterface
 
         return " (" . implode(",", $quoted) . ")";
     }
+
+    /**
+     * Replaces SQL comments with spaces so clause-boundary searches ignore
+     * parentheses and keywords inside those comments. Quoted text is left
+     * unchanged, and so is the SQL inside executable comments. The result
+     * has the same length.
+     */
 
     private static function maskOrdinaryComments(string $sql): string
     {
