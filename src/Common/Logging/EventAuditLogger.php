@@ -545,7 +545,9 @@ class EventAuditLogger implements AuditLoggerInterface
             $masked_sql = self::maskOrdinaryComments($statement);
             $boundary_sql = substr($masked_sql, -strlen($truncated_sql));
             // Bound values follow the statement and stay as they are.
-            $category_sql = substr($masked_sql, -strlen($prefixedWrite->statement)) . substr($comments, strlen($statement));
+            $prefix = substr($masked_sql, 0, strlen($masked_sql) - strlen($prefixedWrite->statement));
+            $category_sql = substr($masked_sql, -strlen($prefixedWrite->statement))
+                . self::bindSuffixFromVerb(substr($comments, strlen($statement)), self::countPlaceholders($prefix), $binds);
         }
         $truncated_sql = str_replace("\n", " ", $truncated_sql);
         $boundary_sql = str_replace("\n", " ", $boundary_sql);
@@ -559,7 +561,10 @@ class EventAuditLogger implements AuditLoggerInterface
             $startset = stripos($boundary_sql, " set ");
             $startvalues = stripos($boundary_sql, " values ");
 
-            if ($startparen > 0) {
+            // A prefixed UPDATE can group its target in parentheses, as in
+            // UPDATE (patient_data) SET .... Those parentheses are not a column list.
+            $updateTarget = $prefixedWrite !== null && $querytype === 'update';
+            if ($startparen > 0 && !$updateTarget) {
                 $truncated_sql = substr($truncated_sql, 0, $startparen);
             }
 
@@ -613,6 +618,67 @@ class EventAuditLogger implements AuditLoggerInterface
      * unchanged, and so is the SQL inside executable comments. The result
      * has the same length.
      */
+
+    /**
+     * Count ? placeholders outside quotes. Used only to drop bound values
+     * that belong to a leading WITH clause or comment before the write verb.
+     */
+    private static function countPlaceholders(string $sql): int
+    {
+        $count = 0;
+        $length = strlen($sql);
+        $offset = 0;
+        while ($offset < $length) {
+            $offset += strcspn($sql, "'?\"`", $offset);
+            if ($offset >= $length) {
+                break;
+            }
+            $char = $sql[$offset];
+            if ($char === '?') {
+                $count++;
+                $offset++;
+                continue;
+            }
+            $quote = $char;
+            $offset++;
+            while ($offset < $length) {
+                if ($sql[$offset] === '\\' && $quote !== '`') {
+                    $offset += 2;
+                    continue;
+                }
+                if ($sql[$offset] === $quote) {
+                    if (($sql[$offset + 1] ?? '') === $quote) {
+                        $offset += 2;
+                        continue;
+                    }
+                    $offset++;
+                    break;
+                }
+                $offset++;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * Drop the leading bound values that belong to the text before the write verb.
+     * Named binds are left unchanged, because their order is not the placeholder order.
+     */
+    private static function bindSuffixFromVerb(string $suffix, int $skip, mixed $binds): string
+    {
+        if ($skip <= 0 || !is_array($binds) || $binds === [] || !array_is_list($binds)) {
+            return $suffix;
+        }
+        $kept = array_slice($binds, $skip);
+        if ($kept === []) {
+            return '';
+        }
+        $quoted = array_map(self::quoteBind(...), $kept);
+
+        return " (" . implode(",", $quoted) . ")";
+    }
+
     private static function maskOrdinaryComments(string $sql): string
     {
         $length = strlen($sql);
