@@ -604,6 +604,8 @@ final class EventAuditLoggerTest extends TestCase
             'stacked comments' => ["/* a */ -- b\n# c\n  /* d */\nUPDATE patient_data SET fname = ? WHERE pid = ?"],
             'commented delete' => ['/* save */ DELETE FROM patient_data WHERE pid = ?'],
             'commented insert' => ['/* save */ INSERT INTO patient_data (fname) VALUES (?)'],
+            'with update' => ['WITH t AS (SELECT pid FROM patient_data WHERE pid = ?) UPDATE patient_data SET fname = ? WHERE pid IN (SELECT pid FROM t)'],
+            'commented recursive with delete' => ["/* save */ WITH RECURSIVE a (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a LIMIT 3), b AS (SELECT ')') -- c\nDELETE FROM patient_data WHERE pid = ?"],
         ];
     }
 
@@ -636,6 +638,9 @@ final class EventAuditLoggerTest extends TestCase
             'hash comment' => ["# read\nSELECT id FROM patient_data WHERE pid = ?"],
             'stacked comments' => ["/* a */ # b\n-- c\nSELECT id FROM patient_data WHERE pid = ?"],
             'unterminated block comment' => ['/* read SELECT id FROM patient_data WHERE pid = ?'],
+            'with select' => ['WITH t AS (SELECT pid FROM patient_data) SELECT id FROM patient_data WHERE pid = ?'],
+            'unclosed with' => ['WITH t AS (SELECT pid FROM patient_data UPDATE patient_data SET fname = ?'],
+            'with without parentheses' => ['WITH t AS SELECT 1 UPDATE patient_data SET fname = ?'],
         ];
     }
 
@@ -747,6 +752,16 @@ final class EventAuditLoggerTest extends TestCase
         $method = new \ReflectionMethod(EventAuditLogger::class, 'operationAfterLeadingComments');
         self::assertSame('update', $method->invoke(null, "--\nUPDATE patient_data SET fname = ?"));
         self::assertSame('select', $method->invoke(null, "--\nSELECT id,\nupdated_at\nFROM patient_data"));
+    }
+
+    public function testAWithClauseIsSkippedToTheOuterVerb(): void
+    {
+        $method = new \ReflectionMethod(EventAuditLogger::class, 'operationAfterLeadingComments');
+        self::assertSame('update', $method->invoke(null, "with x as (select 1) /* c */ -- d\n update patient_data set fname = 'a'"));
+        self::assertSame('update', $method->invoke(null, "WITH t AS (SELECT 'a\\') ', \"(\", `)`) UPDATE patient_data SET fname = 1"));
+        self::assertSame('delete', $method->invoke(null, "WITH `a``b` (n) AS (SELECT 5--1) DELETE FROM patient_data"));
+        self::assertSame('select', $method->invoke(null, 'WITHx AS (SELECT 1) UPDATE patient_data SET fname = 1'));
+        self::assertSame('select', $method->invoke(null, 'WITH t AS (SELECT 1) /* UPDATE */ SELECT * FROM t'));
     }
 
     public function testLargeLeadingBlockCommentDoesNotExhaustPcreStack(): void
