@@ -16,7 +16,6 @@
 
 namespace OpenEMR\Common\Logging;
 
-use Composer\Pcre\Preg;
 use OpenEMR\BC\{
     DatabaseConnectionFactory,
     DatabaseConnectionOptions,
@@ -552,9 +551,9 @@ class EventAuditLogger implements AuditLoggerInterface
         }
         $truncated_sql = str_replace("\n", " ", $truncated_sql);
         $boundary_sql = $prefixedWrite !== null
-            // Any whitespace can separate a clause keyword, as in SET followed by CRLF.
+            // Any whitespace outside quotes can separate a clause keyword, as in SET followed by CRLF.
             // Same-length spaces keep every offset valid for $truncated_sql.
-            ? strtr($boundary_sql, "\n\r\t\f\v", '     ')
+            ? self::normalizeUnquotedWhitespace($boundary_sql)
             : str_replace("\n", " ", $boundary_sql);
         if ($querytype === "select" || ($prefixedWrite !== null && $querytype === "delete")) {
             $startwhere = stripos($boundary_sql, " where ");
@@ -566,21 +565,25 @@ class EventAuditLogger implements AuditLoggerInterface
             $startset = stripos($boundary_sql, " set ");
             $startvalues = stripos($boundary_sql, " values ");
 
-            // A prefixed UPDATE can group its target in parentheses, as in
-            // UPDATE (patient_data) SET .... Those parentheses are not a column list.
-            // Only a target that really opens with a parenthesis skips the cutoff.
-            $updateTarget = $prefixedWrite !== null && $querytype === 'update'
-                && Preg::isMatch('/\A\s*update(?:\s+low_priority)?(?:\s+ignore)?\s*\(/i', $boundary_sql);
-            if ($startparen > 0 && !$updateTarget) {
-                $truncated_sql = substr($truncated_sql, 0, $startparen);
-            }
+            if ($prefixedWrite !== null && $querytype === 'update') {
+                // A prefixed UPDATE can group any target table in parentheses (e.g. JOIN (patient_data)SET ...).
+                // End the table section at the top-level SET keyword outside quotes and parentheses.
+                $topLevelSet = self::findTopLevelSet($boundary_sql);
+                if ($topLevelSet !== false && $topLevelSet > 0) {
+                    $truncated_sql = substr($truncated_sql, 0, $topLevelSet);
+                }
+            } else {
+                if ($startparen > 0) {
+                    $truncated_sql = substr($truncated_sql, 0, $startparen);
+                }
 
-            if ($startvalues > 0) {
-                $truncated_sql = substr($truncated_sql, 0, $startvalues);
-            }
+                if ($startvalues > 0) {
+                    $truncated_sql = substr($truncated_sql, 0, $startvalues);
+                }
 
-            if ($startset > 0) {
-                $truncated_sql = substr($truncated_sql, 0, $startset);
+                if ($startset > 0) {
+                    $truncated_sql = substr($truncated_sql, 0, $startset);
+                }
             }
         }
 
@@ -690,6 +693,97 @@ class EventAuditLogger implements AuditLoggerInterface
      * unchanged, and so is the SQL inside executable comments. The result
      * has the same length.
      */
+
+    /**
+     * Normalize ASCII control whitespace to spaces only outside quoted literals
+     * and quoted identifiers, preserving exact byte offsets.
+     */
+    private static function normalizeUnquotedWhitespace(string $sql): string
+    {
+        $len = strlen($sql);
+        $out = $sql;
+        $quote = '';
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+            if ($quote !== '') {
+                if ($quote !== '`' && $ch === '\\' && $i + 1 < $len) {
+                    $i++;
+                    continue;
+                }
+                if ($ch === $quote) {
+                    if ($i + 1 < $len && $sql[$i + 1] === $quote) {
+                        $i++;
+                        continue;
+                    }
+                    $quote = '';
+                }
+                continue;
+            }
+            if (in_array($ch, ["'", '"', '`'], true)) {
+                $quote = $ch;
+                continue;
+            }
+            if (in_array($ch, ["\n", "\r", "\t", "\f", "\v"], true)) {
+                $out[$i] = ' ';
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Find the byte offset of the top-level SET keyword outside quotes and
+     * parentheses, accepting either whitespace or ')' directly before SET.
+     */
+    private static function findTopLevelSet(string $sql): int|false
+    {
+        $len = strlen($sql);
+        $quote = '';
+        $depth = 0;
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+            if ($quote !== '') {
+                if ($quote !== '`' && $ch === '\\' && $i + 1 < $len) {
+                    $i++;
+                    continue;
+                }
+                if ($ch === $quote) {
+                    if ($i + 1 < $len && $sql[$i + 1] === $quote) {
+                        $i++;
+                        continue;
+                    }
+                    $quote = '';
+                }
+                continue;
+            }
+            if (in_array($ch, ["'", '"', '`'], true)) {
+                $quote = $ch;
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+                continue;
+            }
+            if ($ch === ')') {
+                if ($depth > 0) {
+                    $depth--;
+                }
+                continue;
+            }
+            if ($depth !== 0) {
+                continue;
+            }
+            if (($ch === 's' || $ch === 'S') && $i + 3 < $len && strncasecmp(substr($sql, $i, 3), 'set', 3) === 0) {
+                $prev = $i > 0 ? $sql[$i - 1] : ' ';
+                $next = $sql[$i + 3];
+                if (($prev === ' ' || $prev === ')') && $next === ' ') {
+                    return $i;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private static function maskOrdinaryComments(string $sql): string
     {
