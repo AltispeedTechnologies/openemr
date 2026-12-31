@@ -555,7 +555,12 @@ class EventAuditLogger implements AuditLoggerInterface
             // Same-length spaces keep every offset valid for $truncated_sql.
             ? self::normalizeUnquotedWhitespace($boundary_sql)
             : str_replace("\n", " ", $boundary_sql);
-        if ($querytype === "select" || ($prefixedWrite !== null && $querytype === "delete")) {
+        if ($prefixedWrite !== null && $querytype === "delete") {
+            $startwhere = self::findTopLevelKeyword($boundary_sql, 'where');
+            if ($startwhere !== false && $startwhere > 0) {
+                $truncated_sql = substr($truncated_sql, 0, $startwhere);
+            }
+        } elseif ($querytype === "select") {
             $startwhere = stripos($boundary_sql, " where ");
             if ($startwhere > 0) {
                 $truncated_sql = substr($truncated_sql, 0, $startwhere);
@@ -568,7 +573,7 @@ class EventAuditLogger implements AuditLoggerInterface
             if ($prefixedWrite !== null && $querytype === 'update') {
                 // A prefixed UPDATE can group any target table in parentheses (e.g. JOIN (patient_data)SET ...).
                 // End the table section at the top-level SET keyword outside quotes and parentheses.
-                $topLevelSet = self::findTopLevelSet($boundary_sql);
+                $topLevelSet = self::findTopLevelKeyword($boundary_sql, 'set');
                 if ($topLevelSet !== false && $topLevelSet > 0) {
                     $truncated_sql = substr($truncated_sql, 0, $topLevelSet);
                 }
@@ -812,12 +817,15 @@ class EventAuditLogger implements AuditLoggerInterface
     }
 
     /**
-     * Find the byte offset of the top-level SET keyword outside quotes and
-     * parentheses, accepting either whitespace or ')' directly before SET.
+     * Find the byte offset of a top-level SQL keyword outside quotes and
+     * parentheses, requiring non-identifier boundaries (and not preceded by '.').
      */
-    private static function findTopLevelSet(string $sql): int|false
+    private static function findTopLevelKeyword(string $sql, string $keyword): int|false
     {
         $len = strlen($sql);
+        $kwLen = strlen($keyword);
+        $firstLower = strtolower($keyword[0]);
+        $firstUpper = strtoupper($keyword[0]);
         $quote = '';
         $depth = 0;
         for ($i = 0; $i < $len; $i++) {
@@ -853,10 +861,10 @@ class EventAuditLogger implements AuditLoggerInterface
             if ($depth !== 0) {
                 continue;
             }
-            if (($ch === 's' || $ch === 'S') && $i + 3 < $len && strncasecmp(substr($sql, $i, 3), 'set', 3) === 0) {
+            if (($ch === $firstLower || $ch === $firstUpper) && $i + $kwLen <= $len && strncasecmp(substr($sql, $i, $kwLen), $keyword, $kwLen) === 0) {
                 $prev = $i > 0 ? $sql[$i - 1] : ' ';
-                $next = $sql[$i + 3];
-                if (($prev === ' ' || $prev === ')') && $next === ' ') {
+                $next = $i + $kwLen < $len ? $sql[$i + $kwLen] : ' ';
+                if (!self::isIdentifierByte($prev) && $prev !== '.' && !self::isIdentifierByte($next)) {
                     return $i;
                 }
             }
