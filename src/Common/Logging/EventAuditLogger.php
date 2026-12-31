@@ -566,9 +566,16 @@ class EventAuditLogger implements AuditLoggerInterface
                 $truncated_sql = substr($truncated_sql, 0, $startwhere);
             }
         } else {
-            $startparen = stripos($boundary_sql, "(");
-            $startset = stripos($boundary_sql, " set ");
-            $startvalues = stripos($boundary_sql, " values ");
+            $isPrefixedInsertOrReplace = $prefixedWrite !== null && ($querytype === 'insert' || $querytype === 'replace');
+            $startparen = $isPrefixedInsertOrReplace
+                ? self::findUnquotedOpenParen($boundary_sql)
+                : stripos($boundary_sql, "(");
+            $startset = $isPrefixedInsertOrReplace
+                ? self::findTopLevelKeyword($boundary_sql, 'set')
+                : stripos($boundary_sql, " set ");
+            $startvalues = $isPrefixedInsertOrReplace
+                ? self::findTopLevelKeyword($boundary_sql, 'values')
+                : stripos($boundary_sql, " values ");
 
             if ($prefixedWrite !== null && $querytype === 'update') {
                 // A prefixed UPDATE can group any target table in parentheses (e.g. JOIN (patient_data)SET ...).
@@ -578,7 +585,7 @@ class EventAuditLogger implements AuditLoggerInterface
                     $truncated_sql = substr($truncated_sql, 0, $topLevelSet);
                 }
             } else {
-                if ($prefixedWrite !== null && ($querytype === 'insert' || $querytype === 'replace')) {
+                if ($isPrefixedInsertOrReplace) {
                     // The target table of a prefixed INSERT or REPLACE comes before its row source.
                     // Tables named in a SELECT, WITH or TABLE source must not choose the category.
                     $source = self::findTopLevelRowSource($boundary_sql);
@@ -789,7 +796,7 @@ class EventAuditLogger implements AuditLoggerInterface
                 continue;
             }
             $prev = $i > 0 ? $sql[$i - 1] : ' ';
-            if ($prev === '.' || self::isIdentifierByte($prev)) {
+            if ($prev === '.' || $prev === '@' || self::isIdentifierByte($prev)) {
                 continue;
             }
             foreach (['select', 'with', 'table'] as $keyword) {
@@ -820,6 +827,41 @@ class EventAuditLogger implements AuditLoggerInterface
      * Find the byte offset of a top-level SQL keyword outside quotes and
      * parentheses, requiring non-identifier boundaries (and not preceded by '.').
      */
+    /**
+     * Find the byte offset of the first '(' outside single, double, and backtick quotes.
+     */
+    private static function findUnquotedOpenParen(string $sql): int|false
+    {
+        $len = strlen($sql);
+        $quote = '';
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+            if ($quote !== '') {
+                if ($quote !== '`' && $ch === '\\' && $i + 1 < $len) {
+                    $i++;
+                    continue;
+                }
+                if ($ch === $quote) {
+                    if ($i + 1 < $len && $sql[$i + 1] === $quote) {
+                        $i++;
+                        continue;
+                    }
+                    $quote = '';
+                }
+                continue;
+            }
+            if (in_array($ch, ["'", '"', '`'], true)) {
+                $quote = $ch;
+                continue;
+            }
+            if ($ch === '(') {
+                return $i;
+            }
+        }
+
+        return false;
+    }
+
     private static function findTopLevelKeyword(string $sql, string $keyword): int|false
     {
         $len = strlen($sql);
@@ -864,7 +906,7 @@ class EventAuditLogger implements AuditLoggerInterface
             if (($ch === $firstLower || $ch === $firstUpper) && $i + $kwLen <= $len && strncasecmp(substr($sql, $i, $kwLen), $keyword, $kwLen) === 0) {
                 $prev = $i > 0 ? $sql[$i - 1] : ' ';
                 $next = $i + $kwLen < $len ? $sql[$i + $kwLen] : ' ';
-                if (!self::isIdentifierByte($prev) && $prev !== '.' && !self::isIdentifierByte($next)) {
+                if (!self::isIdentifierByte($prev) && $prev !== '.' && $prev !== '@' && !self::isIdentifierByte($next)) {
                     return $i;
                 }
             }
