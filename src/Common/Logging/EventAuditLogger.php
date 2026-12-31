@@ -855,8 +855,7 @@ class EventAuditLogger implements AuditLoggerInterface
 
     /**
      * Whether the connected server runs the SQL inside this executable comment.
-     * MySQL ignores MariaDB executable comments. A version guard is ignored
-     * when the server is older than the version written after the marker.
+     * See Audit\ExecutableComment for the MySQL and MariaDB rules.
      */
     private static function serverExecutesComment(string $sql, int $offset): bool
     {
@@ -865,25 +864,12 @@ class EventAuditLogger implements AuditLoggerInterface
             return true;
         }
         [$flavor, $version] = $server;
-        $mariaComment = substr($sql, $offset + 2, 2) === 'M!';
-        if ($mariaComment && $flavor !== 'mariadb') {
-            return false;
-        }
-        $digitAt = $offset + ($mariaComment ? 4 : 3);
-        $digits = '';
-        while (isset($sql[$digitAt]) && ctype_digit($sql[$digitAt])) {
-            $digits .= $sql[$digitAt];
-            $digitAt++;
-        }
-        if ($digits === '') {
-            return true;
-        }
 
-        return $version >= (int) $digits;
+        return Audit\ExecutableComment::runsOn($flavor, $version, $sql, $offset);
     }
 
     /**
-     * @return array{string, int}|null flavor and version id, or null when unknown
+     * @return array{'mariadb'|'mysql', int}|null flavor and version id, or null when unknown
      */
     private static function connectedServer(): ?array
     {
