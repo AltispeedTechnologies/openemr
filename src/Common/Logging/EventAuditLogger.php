@@ -573,6 +573,14 @@ class EventAuditLogger implements AuditLoggerInterface
                     $truncated_sql = substr($truncated_sql, 0, $topLevelSet);
                 }
             } else {
+                if ($prefixedWrite !== null && ($querytype === 'insert' || $querytype === 'replace')) {
+                    // The target table of a prefixed INSERT or REPLACE comes before its row source.
+                    // Tables named in a SELECT, WITH or TABLE source must not choose the category.
+                    $source = self::findTopLevelRowSource($boundary_sql);
+                    if ($source !== false && $source > 0) {
+                        $truncated_sql = substr($truncated_sql, 0, $source);
+                    }
+                }
                 if ($startparen > 0) {
                     $truncated_sql = substr($truncated_sql, 0, $startparen);
                 }
@@ -729,6 +737,78 @@ class EventAuditLogger implements AuditLoggerInterface
         }
 
         return $out;
+    }
+
+    /**
+     * Find the byte offset of the first top-level SELECT, WITH or TABLE keyword
+     * outside quotes and parentheses. It starts the row source of an INSERT or
+     * REPLACE. A keyword counts only when no identifier character comes right
+     * before or after it, and no '.' comes before it.
+     */
+    private static function findTopLevelRowSource(string $sql): int|false
+    {
+        $len = strlen($sql);
+        $quote = '';
+        $depth = 0;
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+            if ($quote !== '') {
+                if ($quote !== '`' && $ch === '\\' && $i + 1 < $len) {
+                    $i++;
+                    continue;
+                }
+                if ($ch === $quote) {
+                    if ($i + 1 < $len && $sql[$i + 1] === $quote) {
+                        $i++;
+                        continue;
+                    }
+                    $quote = '';
+                }
+                continue;
+            }
+            if (in_array($ch, ["'", '"', '`'], true)) {
+                $quote = $ch;
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+                continue;
+            }
+            if ($ch === ')') {
+                if ($depth > 0) {
+                    $depth--;
+                }
+                continue;
+            }
+            if ($depth !== 0) {
+                continue;
+            }
+            $prev = $i > 0 ? $sql[$i - 1] : ' ';
+            if ($prev === '.' || self::isIdentifierByte($prev)) {
+                continue;
+            }
+            foreach (['select', 'with', 'table'] as $keyword) {
+                $kwLen = strlen($keyword);
+                if (strncasecmp(substr($sql, $i, $kwLen), $keyword, $kwLen) !== 0) {
+                    continue;
+                }
+                $next = $sql[$i + $kwLen] ?? ' ';
+                if (!self::isIdentifierByte($next)) {
+                    return $i;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a byte can be part of an unquoted identifier: ASCII letters,
+     * digits, '_', '$', or any byte of a multibyte character.
+     */
+    private static function isIdentifierByte(string $byte): bool
+    {
+        return ctype_alnum($byte) || $byte === '_' || $byte === '$' || ord($byte) >= 0x80;
     }
 
     /**
