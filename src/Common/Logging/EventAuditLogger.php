@@ -46,7 +46,7 @@ class EventAuditLogger implements AuditLoggerInterface
         );
     }
 
-    private static function auditConnection(string $site): \Doctrine\DBAL\Connection
+    public static function auditConnection(string $site): \Doctrine\DBAL\Connection
     {
         return DatabaseConnectionFactory::createDbal(DatabaseConnectionOptions::forSite($site), false);
     }
