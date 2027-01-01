@@ -649,6 +649,7 @@ header('Content-type: text/html; charset=utf-8');
                     // recorded the current version, so check the duplicates too.
                     $aclStillBehind = PendingUpgrades::compare($versionService->getSoftwareVersion(), $recordedVersion)->acl
                         || $aclMerger->pending('Clinicians', 'write') !== [];
+                    $chainKeyMissing = false;
                     if ($failureCount > 0) {
                         // Leave the version behind so the upgrade can run again
                         // once the failed statements are fixed.
@@ -660,17 +661,107 @@ header('Content-type: text/html; charset=utf-8');
                             ? 'Updating version indicators. ' . xlt('Patch was also installed, updating version patch indicator')
                             : 'Updating version indicators';
 
-                        echo "<p class='text-success'>" . $line . "...</p><br />\n";
-                        $versionService->update($desiredVersion);
+                        $keyReady = false;
+                        $retainedAnchor = false;
+                        $site = '';
+                        try {
+                            $chainedRow = \OpenEMR\Common\Database\QueryUtils::querySingleRow(
+                                "SELECT 1 AS found FROM log_comment_encrypt WHERE (chain IS NOT NULL AND chain <> '') OR version = 5 LIMIT 1",
+                                [],
+                                false,
+                            );
+                            $siteDir = $GLOBALS['OE_SITE_DIR'] ?? '';
+                            $site = is_string($siteDir) ? $siteDir : '';
+                            // Demo only: sign the anchor left by the earlier unsigned chain.
+                            if (is_array($chainedRow) && \OpenEMR\Common\Logging\Audit\AuditChainKey::stored($site)) {
+                                $legacy = \OpenEMR\Common\Database\QueryUtils::querySingleRow(
+                                    "SELECT log_id, chain FROM log_chain_anchor WHERE id = 1 AND mac = ''",
+                                    [],
+                                    false,
+                                );
+                                if (is_array($legacy) && is_numeric($legacy['log_id'] ?? null) && is_string($legacy['chain'] ?? null)) {
+                                    \OpenEMR\Common\Database\QueryUtils::sqlStatementThrowException(
+                                        'UPDATE log_chain_anchor SET mac = ? WHERE id = 1',
+                                        [\OpenEMR\Common\Logging\Audit\AuditChain::anchorMac(
+                                            (string) $legacy['log_id'],
+                                            $legacy['chain'],
+                                            \OpenEMR\Common\Logging\Audit\AuditChainKey::fromSiteDirectory($site, false)->value(),
+                                        )],
+                                        true,
+                                    );
+                                }
+                            }
+                            $keyReady = \OpenEMR\Common\Logging\Audit\AuditChainKey::provision(
+                                $site,
+                                is_array($chainedRow),
+                                static function (string $sql, array $values): void {
+                                    \OpenEMR\Common\Database\QueryUtils::sqlStatementThrowException($sql, $values, true);
+                                },
+                                static function () use (&$retainedAnchor): ?array {
+                                    $row = \OpenEMR\Common\Database\QueryUtils::querySingleRow(
+                                        'SELECT a.log_id, a.chain, a.mac, (SELECT e.mac FROM log_chain_epoch e ORDER BY e.epoch_no DESC LIMIT 1) AS epoch FROM log_chain_anchor a WHERE a.id = 1',
+                                        [],
+                                        false,
+                                    );
+                                    if (!is_array($row)) {
+                                        return null;
+                                    }
+                                    $retainedAnchor = true;
+                                    $anchor = [];
+                                    foreach ($row as $column => $value) {
+                                        if (is_string($column)) {
+                                            $anchor[$column] = $value;
+                                        }
+                                    }
 
-                        $outcome = $aclStillBehind
-                            ? '<p class="text-danger">' . xlt('The database upgrade finished, but the access controls are still behind. Fix the errors shown above, then run the upgrade again.') . '</p>'
-                            : "<p><p class='text-success'>" . xlt("Database and Access Control upgrade finished.") . "</p></p>";
+                                    return $anchor;
+                                },
+                            );
+                        } catch (\OpenEMR\Common\Database\SqlQueryException) {
+                            $keyReady = false;
+                        }
+                        if (!$keyReady) {
+                            $chainKeyMissing = true;
+                            if ($retainedAnchor && !\OpenEMR\Common\Logging\Audit\AuditChainKey::stored($site)) {
+                                $outcome = '<p class="text-danger">'
+                                    . xlt('The audit chain key file is missing while the database still has a chain anchor. The database version was not updated.')
+                                    . ' '
+                                    . xlt('Restore the audit chain key or follow the restart procedure in Documentation/audit-chain-key.md, then run the upgrade again.')
+                                    . '</p>';
+                            } else {
+                                $outcome = '<p class="text-danger">'
+                                    . xlt('The audit chain key was not stored. The database version was not updated.')
+                                    . ' '
+                                    . xlt('Fix the site directory, then run the upgrade again.')
+                                    . '</p>';
+                            }
+                        } else {
+                            $accountResult = \OpenEMR\Common\Logging\Audit\AuditDatabaseAccountApplicator::ensure(
+                                \OpenEMR\BC\ServiceContainer::getLogger(),
+                            );
+                            $accountStatus = \OpenEMR\BC\ServiceContainer::getTwig()->render(
+                                'core/audit-account-status.html.twig',
+                                ['succeeded' => $accountResult->succeeded, 'message' => $accountResult->message],
+                            );
+                            echo "<p class='text-success'>" . $line . "...</p><br />\n" . $accountStatus;
+                            $versionService->update($desiredVersion);
+                            if ($aclStillBehind) {
+                                $outcome = '<p class="text-danger">'
+                                    . xlt('The database upgrade finished, but the access controls are still behind.')
+                                    . ' '
+                                    . xlt('Fix the errors shown above, then run the upgrade again.')
+                                    . '</p>';
+                            } else {
+                                $outcome = "<p><p class='text-success'>"
+                                    . xlt('Database and Access Control upgrade finished.')
+                                    . '</p></p>';
+                            }
+                        }
                     }
 
                     echo $outcome . PHP_EOL . '</div></body></html>' . PHP_EOL;
                     $upgradeLock->release();
-                    exit($isCli && ($failureCount > 0 || $aclStillBehind) ? 1 : 0);
+                    exit($isCli && ($failureCount > 0 || $aclStillBehind || $chainKeyMissing) ? 1 : 0);
                 }
                 if ($formSubmitted && !$formAccepted) {
                     echo '<p class="text-danger">' . xlt('The upgrade did not start because the form had expired. Submit it again.') . '</p>' . PHP_EOL;

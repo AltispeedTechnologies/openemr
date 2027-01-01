@@ -95,7 +95,10 @@ function verify_translations($definitions, $language, $replace = true): void
     }
 }
 
-function utf8_fopen_read($fileName)
+/**
+ * @return resource|false
+ */
+function utf8_fopen_read(string $fileName)
 {
     $fc = iconv('UTF-8', 'UTF-8', file_get_contents($fileName));
     if (empty($fc)) {
@@ -111,7 +114,7 @@ function verify_file($filename, $language, $replace = true, $source_name = '', $
 {
     if (($handle = utf8_fopen_read("$filename")) !== false) {
         $first = true;
-        while (($data = fgetcsv($handle, 1000, ",")) !== false) {
+        while (($data = fgetcsv($handle, 0, ",", '"', '\\')) !== false) {
             $num = count($data);
             if ($num >= 2) {
                 $constant   = str_replace("\r\n", "\n", $data[$constant_colummn]);

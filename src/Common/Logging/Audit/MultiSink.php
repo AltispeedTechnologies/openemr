@@ -26,8 +26,22 @@ readonly class MultiSink implements SinkInterface
 
     public function record(Event $event): void
     {
+        $committedFailure = null;
         foreach ($this->sinks as $sink) {
-            $sink->record($event);
+            try {
+                $sink->record($event);
+            } catch (\RuntimeException $failure) {
+                if ($event->committedWrite) {
+                    $committedFailure ??= $failure;
+                    continue;
+                }
+                \OpenEMR\BC\ServiceContainer::getLogger()->error('The audit log could not be written', [
+                    'exception' => $failure,
+                ]);
+            }
+        }
+        if ($committedFailure !== null) {
+            throw $committedFailure;
         }
     }
 }

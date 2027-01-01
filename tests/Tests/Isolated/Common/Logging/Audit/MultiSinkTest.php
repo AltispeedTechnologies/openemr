@@ -21,7 +21,7 @@ use PHPUnit\Framework\TestCase;
 
 final class MultiSinkTest extends TestCase
 {
-    private function createEvent(): Event
+    private function createEvent(bool $committedWrite = false): Event
     {
         return new Event(
             current_datetime: '2026-06-26 12:00:00',
@@ -37,6 +37,7 @@ final class MultiSinkTest extends TestCase
             menuItemId: null,
             ccdaDocId: null,
             api: null,
+            committedWrite: $committedWrite,
         );
     }
 
@@ -85,23 +86,22 @@ final class MultiSinkTest extends TestCase
         $multiSink->record($this->createEvent());
     }
 
-    public function testRecordPropagatesExceptionsFromSink(): void
+    public function testRecordDispatchesToRemainingSinksBeforePropagatingFailure(): void
     {
-        // Note: we _may_ want to change this behavior to try dispatching to
-        // all, log all errors, and throw the last one at the end. This was the
-        // previous behavior.
-        $event = $this->createEvent();
+        $event = $this->createEvent(true);
 
         $throwingSink = $this->createMock(SinkInterface::class);
         $throwingSink->expects($this->once())
             ->method('record')
+            ->with($event)
             ->willThrowException(new \RuntimeException('Sink failed'));
 
-        $neverCalledSink = $this->createMock(SinkInterface::class);
-        $neverCalledSink->expects($this->never())
-            ->method('record');
+        $secondSink = $this->createMock(SinkInterface::class);
+        $secondSink->expects($this->once())
+            ->method('record')
+            ->with($event);
 
-        $multiSink = new MultiSink([$throwingSink, $neverCalledSink]);
+        $multiSink = new MultiSink([$throwingSink, $secondSink]);
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Sink failed');
@@ -128,5 +128,19 @@ final class MultiSinkTest extends TestCase
 
         $multiSink = new MultiSink([$sink1, $sink2]);
         $multiSink->record($event);
+    }
+
+    public function testFailedCommittedWriteStillReachesTheNextSink(): void
+    {
+        $event = $this->createEvent(true);
+
+        $failing = $this->createStub(SinkInterface::class);
+        $failing->method('record')->willThrowException(new \RuntimeException('db down'));
+
+        $atnaSink = $this->createMock(SinkInterface::class);
+        $atnaSink->expects($this->once())->method('record')->with($event);
+
+        $this->expectExceptionMessage('db down');
+        (new MultiSink([$failing, $atnaSink]))->record($event);
     }
 }

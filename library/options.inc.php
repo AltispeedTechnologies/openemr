@@ -1504,10 +1504,10 @@ function generate_form_field($frow, $currvalue): void
             $smallform,
             $lbfchange,
             '',
-            null,
+            ($disabled ? ['disabled' => 'disabled'] : null),
             true,
             $backup_list
-        );
+        ) . LayoutsUtils::multiselectPresentMarkerHtml(is_string($field_id) ? $field_id : '', $disabled);
 
     // A set of lab test results; Gestation, 3 radio buttons, test value, notes field:
     } elseif ($data_type == 37) {
@@ -1558,7 +1558,8 @@ function generate_form_field($frow, $currvalue): void
             $disabled,
             $lbfchange,
             true,
-            $smallform
+            $smallform,
+            LayoutsUtils::multiselectPresentMarkerHtml(is_string($field_id) ? $field_id : '', $disabled)
         );
     } elseif ($data_type == 45) { // Multiple provider list, local providers only
         $ures = sqlStatement("SELECT id, fname, lname, specialty FROM users " .
@@ -1582,10 +1583,10 @@ function generate_form_field($frow, $currvalue): void
 
         if (!$got_selected && $currvalue) {
             echo "<option value='" . attr($currvalue) . "' selected>* " . text($currvalue) . " *</option>";
-            echo "</select>";
+            echo "</select>" . LayoutsUtils::multiselectPresentMarkerHtml(is_string($field_id) ? $field_id : '', $disabled);
             echo " <span class='text-danger' title='" . xla('Please choose a valid selection from the list.') . "'>" . xlt('Fix this') . "!</span>";
         } else {
-            echo "</select>";
+            echo "</select>" . LayoutsUtils::multiselectPresentMarkerHtml(is_string($field_id) ? $field_id : '', $disabled);
         }
 
     // Patient selector field.
@@ -2798,19 +2799,20 @@ function generate_display_field($frow, $currvalue): string
             }
         }
     } elseif ($data_type == 54) {
-        $pid = $session->get('pid');
+        // A caller showing another patient's form passes that patient as display_pid.
+        $pid = $frow['display_pid'] ?? $session->get('pid');
         $foreign_table = 'patient_data';
         $foreign_id = $pid;
 
         include "templates/address_display.php";
     } elseif ($data_type == 55) {
-        $pid = $session->get('pid');
+        $pid = $frow['display_pid'] ?? $session->get('pid');
         $foreign_table = 'patient_data';
         $foreign_id = $pid;
 
         include "templates/telecom_display.php";
     } elseif ($data_type == 56) {
-        $pid = $session->get('pid');
+        $pid = $frow['display_pid'] ?? $session->get('pid');
         $foreign_table = 'patient_data';
         $foreign_id = $pid;
 
@@ -4423,7 +4425,8 @@ function dropdown_facility(
     $disabled = '',
     $onchange = '',
     $multiple = false,
-    $class = ''
+    $class = '',
+    string $afterHtml = ''
 ): void {
     $have_selected = false;
     $fres = (new FacilityService())->getAllFacility();
@@ -4469,8 +4472,12 @@ function dropdown_facility(
         echo "    <option value='" . attr($option_value) . "' $option_selected_attr>" . text($option_content) . "</option>\n";
     }
 
+    $knownIds = [];
     foreach ($fres as $frow) {
         $facility_id = $frow['id'];
+        if (is_int($facility_id) || is_string($facility_id)) {
+            $knownIds[] = (string) $facility_id;
+        }
         $option_value = $facility_id;
         $option_selected_attr = '';
         if ($multiple) {
@@ -4503,6 +4510,15 @@ function dropdown_facility(
         echo "    <option value='" . attr($option_value) . "' $option_selected_attr>" . text($option_content) . "</option>\n";
     }
 
+    $unknownOptions = '';
+    if ($multiple) {
+        // Keep stored ids that match no facility selected, so saving the form with
+        // the present marker does not silently erase a value the list cannot show.
+        foreach (LayoutsUtils::unmatchedStoredIds($selected, $knownIds) as $storedId) {
+            $unknownOptions .= "    <option value='" . attr($storedId) . "' label='" . attr('(' . xl('Do not change') . ')') . "' selected='selected'>" . text(xl('Missing or Invalid') . ' (' . $storedId . ')') . "</option>\n";
+        }
+    }
+
     if (!$have_selected && !$multiple) {
         $option_value = $selected;
         $option_label = '(' . xl('Do not change') . ')';
@@ -4510,7 +4526,7 @@ function dropdown_facility(
         echo "    <option value='" . attr($option_value) . "' label='" . attr($option_label) . "' selected='selected'>" . text($option_content) . "</option>\n";
     }
 
-    echo "   </select>\n";
+    echo $unknownOptions . "   </select>" . $afterHtml . "\n";
 }
 
 /**

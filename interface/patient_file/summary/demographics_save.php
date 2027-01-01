@@ -22,6 +22,7 @@ use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Common\Csrf\CsrfUtils;
+use OpenEMR\Common\Layouts\LayoutsUtils;
 use OpenEMR\Common\Session\SessionWrapperFactory;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Events\Patient\PatientUpdatedEventAux;
@@ -50,6 +51,20 @@ if ($pid) {
         AccessDeniedHelper::deny('Adding demographics is not authorized');
     }
 }
+
+$patientFormUnreadable = false;
+try {
+    \OpenEMR\Common\Http\RawPostParser::fromGlobals()->applyToGlobals();
+} catch (\OpenEMR\Common\Http\RawPostParserException $rawPostFailure) {
+    \OpenEMR\BC\ServiceContainer::getLogger()->error('Patient form could not be read', [
+        'exception' => $rawPostFailure,
+    ]);
+    $patientFormUnreadable = true;
+}
+if ($patientFormUnreadable) {
+    die(xlt('Save did not complete. Please contact your administrator.'));
+}
+
 
 foreach ($_POST as $key => $val) {
     if ($val == "MM/DD/YYYY") {
@@ -183,7 +198,7 @@ while ($frow = sqlFetchArray($fres)) {
                 'error' => $e->getMessage()
             ]);
         }
-    } elseif (isset($_POST["form_$field_id"]) || $data_type == 21) {
+    } elseif (LayoutsUtils::isSubmittedField(is_numeric($data_type) ? (int) $data_type : 0, is_string($field_id) ? $field_id : '', $_POST)) {
         $newdata[$table][$colname] = get_layout_form_value($frow);
     }
 }
@@ -191,15 +206,23 @@ while ($frow = sqlFetchArray($fres)) {
 // Save patient and employer data
 try {
     updatePatientData($pid, $newdata['patient_data']);
-    if (!OEGlobalsBag::getInstance()->getBoolean('omit_employers')) {
-        (new EmployerService())->updateEmployerData($pid, $newdata['employer_data'], false, $newdata['patient_data']);
-    }
 } catch (\Throwable $e) {
     $logger->error("Error updating patient/employer data", [
         'pid' => $pid,
         'error' => $e->getMessage()
     ]);
     die("Error updating patient data: " . $e->getMessage());
+}
+if (!OEGlobalsBag::getInstance()->getBoolean('omit_employers')) {
+    try {
+        (new EmployerService())->updateEmployerData($pid, $newdata['employer_data'], false, $newdata['patient_data']);
+    } catch (\RuntimeException $failure) {
+        $logger->error('Employer data was not saved', [
+            'pid' => $pid,
+            'exception' => $failure,
+        ]);
+        OEGlobalsBag::getInstance()->set('employer_not_saved', true);
+    }
 }
 
 // Handle address fields through ContactAddressService

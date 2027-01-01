@@ -488,7 +488,6 @@ class FeeSheet
         $li['hidden']['billed'] = $billed;
         $li['hidden']['id'] = $id;
         $li['hidden']['codes_id'] = $codes_id;
-
         // This logic is only used for family planning clinics, and then only when
         // the option is chosen to use or auto-generate Contraception forms.
         // It adds contraceptive method and effectiveness to relevant lines.
@@ -846,6 +845,7 @@ class FeeSheet
 
         $copay_update = false;
         $update_session_id = '';
+        $autojustify = ''; // justification most recently seen, copied to blank lines below it
         $ct0  = ''; // takes the code type of the first fee type code type entry from the fee sheet, against which the copay is posted
         $cod0 = ''; // takes the code of the first fee type code type entry from the fee sheet, against which the copay is posted
         $mod0 = ''; // takes the modifier of the first fee type code type entry from the fee sheet, against which the copay is posted
@@ -869,7 +869,8 @@ class FeeSheet
                 $pricelevel = $iter['pricelevel'] ?? '';
                 $revenue_code  = empty($iter['revenue_code']) ? '' : trim((string) $iter['revenue_code']);
                 $modifier  = empty($iter['mod']) ? '' : trim((string) $iter['mod']);
-                $justify   = empty($iter['justify'  ]) ? '' : trim((string) $iter['justify']);
+                // A deleted line keeps no justification, so it is not copied from.
+                $justify   = ($del || empty($iter['justify'  ])) ? '' : trim((string) $iter['justify']);
                 $notecodes = empty($iter['notecodes']) ? '' : trim((string) $iter['notecodes']);
                 $provid    = empty($iter['provid'   ]) ? 0 : intval($iter['provid']);
 
@@ -951,12 +952,15 @@ class FeeSheet
 
                         # Code to create justification for all codes based on first justification
                 if (OEGlobalsBag::getInstance()->getBoolean('replicate_justification')) {
-                    if ($justify != '') {
+                    // A justification this save filled in is only for that charge's
+                    // diagnosis type. Do not copy it onto a later unmatched charge.
+                    $generatedJustify = is_array($iter) && ($iter['justify_filled'] ?? false) === true;
+                    if ($justify != '' && !$generatedJustify) {
                          $autojustify = $justify;
                     }
                 }
 
-                if ((OEGlobalsBag::getInstance()->getBoolean('replicate_justification')) && ($justify == '') && check_is_code_type_justify($code_type)) {
+                if ((OEGlobalsBag::getInstance()->getBoolean('replicate_justification')) && ($justify == '') && is_string($code_type) && check_is_code_type_justify($code_type)) {
                     $justify =  $autojustify;
                 }
 
@@ -996,6 +1000,7 @@ class FeeSheet
                     } elseif (!$del) {
                         if (!empty($tmp)) {
                               $tmparr = ['code' => $code, 'authorized' => $auth];
+                            $autoFilled = false;
                             if (isset($iter['units'    ])) {
                                 $tmparr['units'      ] = $units;
                             }
@@ -1021,7 +1026,12 @@ class FeeSheet
                             }
 
                             if (isset($iter['justify'  ])) {
-                                $tmparr['justify'    ] = $justify;
+                                $rawJustify = $tmp['justify'] ?? null;
+                                $storedJustify = is_string($rawJustify) ? trim($rawJustify) : '';
+                                $autoFilled = is_array($iter) && ($iter['justify_filled'] ?? false) === true;
+                                if (\OpenEMR\Billing\FeeLineJustification::shouldWriteJustification($autoFilled, $storedJustify)) {
+                                    $tmparr['justify'] = $justify;
+                                }
                             }
 
                             if (isset($iter['notecodes'])) {
@@ -1046,7 +1056,17 @@ class FeeSheet
                                         $this->logFSMessage(xl('Service provider changed'), $value, $logarr);
                                     }
 
-                                    sqlStatement("UPDATE billing SET `$key` = ? WHERE id = ?", [$value, $id]);
+                                    // An auto-filled justification only fills a charge that is still
+                                    // unbilled, active, and blank now, not just when it was read.
+                                    if ($autoFilled && $key === 'justify') {
+                                        QueryUtils::sqlStatementThrowException(
+                                            "UPDATE billing SET `justify` = ? WHERE id = ? AND billed = 0 AND activity = 1"
+                                            . " AND (justify IS NULL OR TRIM(justify) = '')",
+                                            [$value, $id]
+                                        );
+                                    } else {
+                                        sqlStatement("UPDATE billing SET `$key` = ? WHERE id = ?", [$value, $id]);
+                                    }
                                 }
                             }
                         }

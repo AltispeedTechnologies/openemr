@@ -49,10 +49,11 @@ $resLanguage = sqlStatement("select * from lang_languages where  lang_id = ?", [
 $rowLanguage = sqlFetchArray($resLanguage);
 $lang_description = $rowLanguage['lang_description'];
 
-$handle = utf8_fopen_read($_FILES["language_file"]["tmp_name"]);
+$tmpName = $_FILES["language_file"]["tmp_name"] ?? "";
+$handle = is_string($tmpName) && $tmpName !== "" ? utf8_fopen_read($tmpName) : false;
 $file_contents = [];
 if ($handle) {
-    while (($data = fgetcsv($handle, 1000, ",")) !== false) {
+    while (($data = fgetcsv($handle, 0, ",", '"', '\\')) !== false) {
         $file_contents[] = $data;
     }
 }
