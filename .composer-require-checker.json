@@ -96,6 +96,7 @@
         "note",
         "opcache_invalidate",
         "posix_geteuid",
+        "posix_getpwuid",
         "resolve_rules_sql",
         "setGpRelation",
         "sqlBeginTrans",
